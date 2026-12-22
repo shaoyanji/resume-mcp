@@ -253,15 +253,30 @@ func jobTarget(jd string, r *Resume) string {
 		return r.Target
 	}
 	kws := keywords(jd)
-	if len(kws) == 0 {
-		return ""
+	// Drop generic action verbs so the target reads as skills/roles, not
+	// "operate, actions, build, cd, ci, code".
+	verb := map[string]bool{
+		"operate": true, "build": true, "lead": true, "design": true,
+		"manage": true, "develop": true, "work": true, "use": true, "used": true,
+		"implement": true, "maintain": true, "support": true, "drive": true,
+		"action": true, "actions": true, "strong": true, "required": true,
+		"experience": true, "team": true, "teams": true, "including": true,
 	}
-	// Cap to the top terms that read like a target.
-	n := len(kws)
+	filtered := make([]string, 0, len(kws))
+	for _, k := range kws {
+		if verb[k] {
+			continue
+		}
+		filtered = append(filtered, k)
+	}
+	if len(filtered) == 0 {
+		filtered = kws
+	}
+	n := len(filtered)
 	if n > 6 {
 		n = 6
 	}
-	return "Target: " + strings.Join(kws[:n], ", ")
+	return "Target: " + strings.Join(filtered[:n], ", ")
 }
 
 // buildCVJSON maps the resume (+ posting) into the cv.typ record. The basic
@@ -278,6 +293,21 @@ func buildCVJSON(r *Resume, jd string) (cvDoc, error) {
 	// the others, and JSON null is not an array ("type none has no method at").
 	if d.Links == nil {
 		d.Links = []string{}
+	}
+	// Dedupe links and drop the site (shown separately) so the contact line
+	// never repeats the site or orphan a bullet on its own line.
+	{
+		seen := map[string]bool{}
+		ded := make([]string, 0, len(d.Links))
+		for _, l := range d.Links {
+			l = strings.TrimSpace(l)
+			if l == "" || l == d.Site || seen[l] {
+				continue
+			}
+			seen[l] = true
+			ded = append(ded, l)
+		}
+		d.Links = ded
 	}
 	d.Work = []cvWork{}
 	d.Projects = []cvProject{}

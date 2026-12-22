@@ -64,9 +64,10 @@
   #text(size: if compact { 8pt } else { 9pt }, fill: muted)[#p.title]
   #v(2pt)
   #text(size: if compact { 7.4pt } else { 8.5pt }, fill: rgb("#374151"))[
-    #p.handle • #p.location.split(" · ").at(0) \
-    #d.site \
-    #if d.links.len() > 0 [ • #d.links.join(" • ") ]
+    #p.handle
+    #if p.location != "" [ • #p.location.split(" · ").at(0) ]
+    #if d.site != "" [ • #d.site ]
+    #for l in d.links [ • #l ]
   ]
 ]
 #if photo == none [
