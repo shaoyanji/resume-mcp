@@ -442,12 +442,12 @@ func renderCV(r *Resume, jd string) (string, error) {
 		return "", err
 	}
 	pdf := filepath.Join(work, "cv.pdf")
-	compile := exec.Command("typst", "compile", "--pdf-standard", "ua-1", "--root", work, "cv.typ", pdf)
+	compile := exec.Command("typst", "compile", "--pdf-standard", "ua-1", "--root", work, filepath.Join(work, "cv.typ"), pdf)
 	if out, err := compile.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("typst compile: %w: %s", err, out)
 	}
 	// Audit 1: typeset page budget + last-page content floor.
-	if err := typesetCheck(work, "cv.typ", typestBudget, minLastMM); err != nil {
+	if err := typesetCheck(work, filepath.Join(work, "cv.typ"), typestBudget, minLastMM); err != nil {
 		return "", err
 	}
 	// Audit 2: ATS read-back — the PDF must say what the record says.
@@ -523,9 +523,9 @@ func esc(s string) string {
 
 func coverLetterTypst(r *Resume, cl string) string {
 	var b strings.Builder
-	b.WriteString("#set page(size: \"a4\", margin: 2cm)\n")
-	b.WriteString("#set text(font: \"Libertinus\", size: 11pt)\n")
-	b.WriteString("#set par(leading: 1.3, first-line-indent: 0)\n\n")
+	b.WriteString("set page(size: \"a4\", margin: 2cm)\n")
+	b.WriteString("set text(font: \"Libertinus\", size: 11pt)\n")
+	b.WriteString("set par(leading: 1.3, first-line-indent: 0)\n\n")
 	fmt.Fprintf(&b, "#align(center)[text(16pt, weight: bold)[%s]]\n\n", esc(r.Name))
 	for _, para := range strings.Split(cl, "\n\n") {
 		para = strings.TrimSpace(para)
