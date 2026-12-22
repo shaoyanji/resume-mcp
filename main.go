@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,15 @@ import (
 	"sort"
 	"strings"
 )
+
+// The real CV template (lib/matt/cv.typ) is embedded so the MCP compiles the
+// same document that Matt.bountystash.com/cv.pdf is built from — same design,
+// same <typeset> report — and runs the same audited pipeline: typeset
+// page-budget check + ATS read-back, instead of shipping a basic left-aligned
+// PDF that nobody checked.
+//
+//go:embed cv.typ
+var cvTemplate string
 
 type Work struct {
 	Title   string   `json:"title"`
@@ -29,15 +39,40 @@ type Education struct {
 	Year        string `json:"year"`
 }
 
+// Project is an optional rich entry (mirrors cv.typ's projects[]).
+type Project struct {
+	Name    string `json:"name"`
+	URL     string `json:"url,omitempty"`
+	Period  string `json:"period,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// StackGroup is an optional skill category (mirrors cv.typ's stack[]).
+type StackGroup struct {
+	Category string   `json:"category"`
+	Items    []string `json:"items"`
+}
+
 type Resume struct {
-	Name      string      `json:"name"`
-	Email     string      `json:"email"`
-	Phone     string      `json:"phone"`
-	Location  string      `json:"location"`
-	Summary   string      `json:"summary"`
-	Work      []Work      `json:"work"`
-	Education []Education `json:"education"`
-	Skills    []string    `json:"skills"`
+	Name        string      `json:"name"`
+	Email       string      `json:"email"`
+	Phone       string      `json:"phone"`
+	Location    string      `json:"location"`
+	Summary     string      `json:"summary"`
+	Work        []Work      `json:"work"`
+	Education   []Education `json:"education"`
+	Skills      []string    `json:"skills"`
+	// Optional rich fields that let the output reach the cv.pdf spec; derived
+	// from the basic fields when absent.
+	Title      string      `json:"title,omitempty"`
+	Handle     string      `json:"handle,omitempty"`
+	Site       string      `json:"site,omitempty"`
+	Links      []string    `json:"links,omitempty"`
+	Projects   []Project   `json:"projects,omitempty"`
+	Stack      []StackGroup `json:"stack,omitempty"`
+	Languages  string      `json:"languages,omitempty"`
+	WorkAuth   string      `json:"workAuth,omitempty"`
+	Target     string      `json:"target,omitempty"`
 }
 
 type CompileInput struct {
@@ -56,6 +91,8 @@ type CompileOutput struct {
 var (
 	artifactsDir = envOr("ARTIFACTS_DIR", "/opt/resume-mcp/artifacts")
 	publicURL    = strings.TrimSpace(os.Getenv("PUBLIC_URL"))
+	typestBudget = 2 // cv.pdf is a two-page document; the typeset check enforces it
+	minLastMM    = 40 // mm of content the final page must carry (not a spillover)
 )
 
 func envOr(k, def string) string {
@@ -154,79 +191,300 @@ func matches(r *Resume, kws []string) []string {
 	return out
 }
 
-// esc escapes text for Typst markup so literal #, *, _, [ ] cannot break layout.
-func esc(s string) string {
-	r := strings.NewReplacer(
-		`\`, `\\`,
-		`#`, `\#`,
-		`*`, `\*`,
-		`_`, `\_`,
-		`[`, `\[`,
-		`]`, `\]`,
-	)
-	return r.Replace(s)
+// ---- cv.json record (mirrors lib/matt/cv.typ's expected schema) ----
+
+type cvWork struct {
+	Title      string   `json:"title"`
+	Role       string   `json:"role"`
+	Period     string   `json:"period"`
+	Description string  `json:"description"`
+	Highlights []string `json:"highlights"`
 }
 
-func resumeTypst(r *Resume, matched []string) string {
-	var b strings.Builder
-	b.WriteString("#set page(size: \"a4\", margin: 1.8cm)\n")
-	b.WriteString("#set text(font: \"Libertinus\", size: 10.5pt)\n")
-	b.WriteString("#set par(leading: 1.15)\n\n")
-	fmt.Fprintf(&b, "#align(center)[text(19pt, weight: bold)[%s]]\n", esc(r.Name))
-	var contact []string
-	if r.Email != "" {
-		contact = append(contact, esc(r.Email))
+type cvProject struct {
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Period  string `json:"period"`
+	Summary string `json:"summary"`
+}
+
+type cvEducation struct {
+	School string `json:"school"`
+	Degree string `json:"degree"`
+	Period string `json:"period"`
+}
+
+type cvStack struct {
+	Category string   `json:"category"`
+	Items    []string `json:"items"`
+}
+
+type cvDoc struct {
+	Lang        string       `json:"lang"`
+	Pages       int          `json:"pages"`
+	InlineDates bool         `json:"inlineDates"`
+	Site        string       `json:"site"`
+	Links       []string     `json:"links"`
+	Profile     struct {
+		Name      string `json:"name"`
+		Title     string `json:"title"`
+		Handle    string `json:"handle"`
+		Location  string `json:"location"`
+		Bio       string `json:"bio"`
+		Target    string `json:"target"`
+		Languages string `json:"languages"`
+		WorkAuth  string `json:"workAuth"`
+	} `json:"profile"`
+	Work      []cvWork      `json:"work"`
+	Projects  []cvProject   `json:"projects"`
+	Education []cvEducation `json:"education"`
+	Stack     []cvStack     `json:"stack"`
+}
+
+// jobTarget derives a "Target:" line from the posting so the PDF reflects the
+// role; falls back to the resume's own target when the posting yields nothing.
+func jobTarget(jd string, r *Resume) string {
+	if r.Target != "" {
+		return r.Target
 	}
-	if r.Phone != "" {
-		contact = append(contact, esc(r.Phone))
+	kws := keywords(jd)
+	if len(kws) == 0 {
+		return ""
 	}
-	if r.Location != "" {
-		contact = append(contact, esc(r.Location))
+	// Cap to the top terms that read like a target.
+	n := len(kws)
+	if n > 6 {
+		n = 6
 	}
-	if len(contact) > 0 {
-		fmt.Fprintf(&b, "#align(center)[%s]\n\n", strings.Join(contact, "  ·  "))
+	return "Target: " + strings.Join(kws[:n], ", ")
+}
+
+// buildCVJSON maps the resume (+ posting) into the cv.typ record. The basic
+// fields derive the rich ones (summary->bio, skills->stack, work/education
+// shaped to cv.typ's entries); optional rich fields override.
+func buildCVJSON(r *Resume, jd string) (cvDoc, error) {
+	var d cvDoc
+	d.Lang = "en"
+	d.Pages = typestBudget
+	d.InlineDates = false
+	d.Site = r.Site
+	d.Links = r.Links
+
+	d.Profile.Name = r.Name
+	if r.Title != "" {
+		d.Profile.Title = r.Title
+	} else {
+		d.Profile.Title = "Curriculum Vitae"
 	}
-	if r.Summary != "" {
-		fmt.Fprintf(&b, "#text(12pt, weight: bold)[Summary]\n%s\n\n", esc(r.Summary))
+	d.Profile.Handle = r.Handle
+	if d.Profile.Handle == "" {
+		d.Profile.Handle = r.Email
 	}
-	fmt.Fprintf(&b, "#text(12pt, weight: bold)[Skills]\n%s\n\n", esc(strings.Join(r.Skills, ", ")))
-	fmt.Fprintf(&b, "#text(12pt, weight: bold)[Experience]\n")
+	d.Profile.Location = r.Location
+	d.Profile.Bio = r.Summary
+	d.Profile.Target = jobTarget(jd, r)
+	d.Profile.Languages = r.Languages
+	d.Profile.WorkAuth = r.WorkAuth
+
 	for _, w := range r.Work {
-		fmt.Fprintf(&b, "#text(11.5pt, weight: bold)[%s · %s]\n", esc(w.Title), esc(w.Company))
-		fmt.Fprintf(&b, "#text(9.5pt)[%s – %s]\n", esc(w.Start), esc(w.End))
-		for _, bl := range w.Bullets {
-			fmt.Fprintf(&b, "  - %s\n", esc(bl))
+		cw := cvWork{Title: w.Company, Role: w.Title, Highlights: w.Bullets}
+		switch {
+		case w.Start != "" && w.End != "" && w.End != "present":
+			cw.Period = w.Start + " — " + w.End
+		case w.Start != "" && w.End == "present":
+			cw.Period = w.Start + " — now"
+		case w.Start != "":
+			cw.Period = w.Start
+		default:
+			cw.Period = ""
 		}
-		b.WriteString("\n")
+		d.Work = append(d.Work, cw)
 	}
-	fmt.Fprintf(&b, "#text(12pt, weight: bold)[Education]\n")
+
+	for _, p := range r.Projects {
+		d.Projects = append(d.Projects, cvProject{Name: p.Name, URL: p.URL, Period: p.Period, Summary: p.Summary})
+	}
+
 	for _, e := range r.Education {
-		fmt.Fprintf(&b, "  %s, %s (%s)\n", esc(e.Degree), esc(e.Institution), esc(e.Year))
+		d.Education = append(d.Education, cvEducation{School: e.Institution, Degree: e.Degree, Period: e.Year})
 	}
-	if len(matched) > 0 {
-		fmt.Fprintf(&b, "\n#text(12pt, weight: bold)[Matched to posting]\n%s\n", esc(strings.Join(matched, ", ")))
-	}
-	return b.String()
-}
 
-func coverLetterTypst(r *Resume, cl string) string {
-	var b strings.Builder
-	b.WriteString("#set page(size: \"a4\", margin: 2cm)\n")
-	b.WriteString("#set text(font: \"Libertinus\", size: 11pt)\n")
-	b.WriteString("#set par(leading: 1.3, first-line-indent: 0)\n\n")
-	fmt.Fprintf(&b, "#align(center)[text(16pt, weight: bold)[%s]]\n\n", esc(r.Name))
-	for _, para := range strings.Split(cl, "\n\n") {
-		para = strings.TrimSpace(para)
-		if para == "" {
-			continue
+	if len(r.Stack) > 0 {
+		for _, g := range r.Stack {
+			d.Stack = append(d.Stack, cvStack{Category: g.Category, Items: g.Items})
 		}
-		para = strings.ReplaceAll(para, "\n", " ")
-		fmt.Fprintf(&b, "%s\n\n", esc(para))
+	} else if len(r.Skills) > 0 {
+		d.Stack = append(d.Stack, cvStack{Category: "Skills", Items: r.Skills})
 	}
-	return b.String()
+
+	return d, nil
 }
 
-// renderPDF compiles a Typst source to PDF in the artifacts dir and returns a link.
+// recordStrings collects the literal strings the ATS read-back must find in the
+// PDF, so a template drop or a reworded heading fails the audit instead of
+// shipping a document that no longer says what the record says.
+func recordStrings(d cvDoc) []string {
+	var s []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			s = append(s, v)
+		}
+	}
+	add(d.Profile.Name)
+	add(d.Profile.Title)
+	for _, w := range d.Work {
+		add(w.Title)
+		add(w.Role)
+		for _, h := range w.Highlights {
+			add(h)
+		}
+	}
+	for _, p := range d.Projects {
+		add(p.Name)
+	}
+	for _, e := range d.Education {
+		add(e.School)
+		add(e.Degree)
+	}
+	for _, g := range d.Stack {
+		for _, it := range g.Items {
+			add(it)
+		}
+	}
+	return s
+}
+
+// typesetCheck runs the same rule as lib/typeset.nix: the <typeset> report must
+// exist, pages must equal the budget, and a final page must carry real content
+// (a spillover is not a page). Needs typst on PATH.
+func typesetCheck(workDir, source string, budget, minLast int) error {
+	cmd := exec.Command("typst", "eval", "--root", workDir, "--in", source, "--format", "json", `query(<typeset>).first().value`)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("typeset: no <typeset> report (template must end with one): %v", err)
+	}
+	var rep struct {
+		Pages int     `json:"pages"`
+		Last  float64 `json:"last"`
+	}
+	if err := json.Unmarshal(out, &rep); err != nil {
+		return fmt.Errorf("typeset: bad report: %v", err)
+	}
+	if rep.Pages != budget {
+		return fmt.Errorf("typeset: made %d page(s), budget %d — tighten the copy or change the budget deliberately", rep.Pages, budget)
+	}
+	if rep.Pages > 1 && rep.Last < float64(minLast) {
+		return fmt.Errorf("typeset: ends with %.0f mm on the last page (floor %d mm) — spillover, not a page", rep.Last, minLast)
+	}
+	return nil
+}
+
+// atsCheck reads the PDF back in reading order (pdftotext, not -layout) and
+// verifies the record's strings appear and no word is hyphenated at a line end —
+// the cv-ats-check.sh rules, in-process so the MCP refuses to ship a PDF that
+// drifted from its record.
+func atsCheck(pdfPath string, d cvDoc) error {
+	cmd := exec.Command("pdftotext", pdfPath, "-")
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("ats: pdftotext failed: %v", err)
+	}
+	text := string(out)
+	norm := strings.Join(strings.Fields(text), " ")
+	for _, s := range recordStrings(d) {
+		// Match on a whitespace-normalized form; allow the template to hyphenate
+		// long tokens only if the whole token still appears.
+		if !strings.Contains(norm, strings.Join(strings.Fields(s), " ")) {
+			return fmt.Errorf("ats: record string not found in PDF: %q", s)
+		}
+	}
+	// No word hyphenated at a line end (a line ending in "-" whose next line
+	// continues a lowercase word).
+	lines := strings.Split(text, "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		if strings.HasSuffix(strings.TrimRight(lines[i], " "), "-") {
+			next := strings.TrimLeft(lines[i+1], " ")
+			if next != "" && next[0] >= 'a' && next[0] <= 'z' {
+				return fmt.Errorf("ats: word hyphenated at line end near %q", strings.TrimSpace(lines[i]))
+			}
+		}
+	}
+	return nil
+}
+
+// renderCV compiles the embedded cv.typ against a generated cv.json record and
+// runs the audited pipeline (typeset budget + ATS read-back) before returning a
+// link. On any audit failure it returns the defect and no link, so a defective
+// PDF is never served as if it were fine.
+func renderCV(r *Resume, jd string) (string, error) {
+	if _, err := exec.LookPath("typst"); err != nil {
+		return "", fmt.Errorf("typst not installed on server")
+	}
+	d, err := buildCVJSON(r, jd)
+	if err != nil {
+		return "", err
+	}
+	record, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	work, err := os.MkdirTemp("", "resume-cv-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(work)
+	// The template reads "cv.json" relative to its root.
+	if err := os.WriteFile(filepath.Join(work, "cv.json"), record, 0644); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(work, "cv.typ"), []byte(cvTemplate), 0644); err != nil {
+		return "", err
+	}
+	pdf := filepath.Join(work, "cv.pdf")
+	compile := exec.Command("typst", "compile", "--pdf-standard", "ua-1", "--root", work, "cv.typ", pdf)
+	if out, err := compile.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("typst compile: %w: %s", err, out)
+	}
+	// Audit 1: typeset page budget + last-page content floor.
+	if err := typesetCheck(work, "cv.typ", typestBudget, minLastMM); err != nil {
+		return "", err
+	}
+	// Audit 2: ATS read-back — the PDF must say what the record says.
+	if err := atsCheck(pdf, d); err != nil {
+		return "", err
+	}
+	// Publish and expose.
+	if err := os.MkdirAll(artifactsDir, 0755); err != nil {
+		return "", err
+	}
+	name := newID(8) + "-resume.pdf"
+	dst := filepath.Join(artifactsDir, name)
+	in, err := os.Open(pdf)
+	if err != nil {
+		return "", err
+	}
+	out, err := os.Create(dst)
+	if err != nil {
+		in.Close()
+		return "", err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		in.Close()
+		return "", err
+	}
+	out.Close()
+	in.Close()
+	rel := "/artifacts/" + name
+	if publicURL != "" {
+		return strings.TrimRight(publicURL, "/") + rel, nil
+	}
+	return rel, nil
+}
+
+// renderPDF compiles a Typst source to PDF (simple, for the cover letter) and
+// returns a link. Kept separate from renderCV so the CV gets the full audit.
 func renderPDF(kind, typ string) (string, error) {
 	if _, err := exec.LookPath("typst"); err != nil {
 		return "", fmt.Errorf("typst not installed on server")
@@ -249,6 +507,35 @@ func renderPDF(kind, typ string) (string, error) {
 		return strings.TrimRight(publicURL, "/") + rel, nil
 	}
 	return rel, nil
+}
+
+func esc(s string) string {
+	r := strings.NewReplacer(
+		`\`, `\\`,
+		`#`, `\#`,
+		`*`, `\*`,
+		`_`, `\_`,
+		`[`, `\[`,
+		`]`, `\]`,
+	)
+	return r.Replace(s)
+}
+
+func coverLetterTypst(r *Resume, cl string) string {
+	var b strings.Builder
+	b.WriteString("#set page(size: \"a4\", margin: 2cm)\n")
+	b.WriteString("#set text(font: \"Libertinus\", size: 11pt)\n")
+	b.WriteString("#set par(leading: 1.3, first-line-indent: 0)\n\n")
+	fmt.Fprintf(&b, "#align(center)[text(16pt, weight: bold)[%s]]\n\n", esc(r.Name))
+	for _, para := range strings.Split(cl, "\n\n") {
+		para = strings.TrimSpace(para)
+		if para == "" {
+			continue
+		}
+		para = strings.ReplaceAll(para, "\n", " ")
+		fmt.Fprintf(&b, "%s\n\n", esc(para))
+	}
+	return b.String()
 }
 
 func compileResume(in CompileInput) (*CompileOutput, error) {
@@ -309,11 +596,12 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 		"Sincerely,\n" + r.Name
 
 	out := &CompileOutput{Resume: sb.String(), CoverLetter: cl}
-	// Best-effort PDF artifacts: the text result still stands if Typst is missing/fails.
-	if rp, err := renderPDF("resume", resumeTypst(r, matched)); err == nil {
+	// The CV PDF is the audited artifact (cv.typ + typeset + ATS). The cover
+	// letter is a simple PDF; text results stand if Typst is missing/fails.
+	if rp, err := renderCV(r, in.JobDescription); err == nil {
 		out.ResumePDF = rp
 	} else {
-		out.PDFError = "resume pdf: " + err.Error() + "; "
+		out.PDFError = "resume pdf (audited): " + err.Error() + "; "
 	}
 	if cp, err := renderPDF("cover", coverLetterTypst(r, cl)); err == nil {
 		out.CoverLetterPDF = cp
@@ -346,13 +634,13 @@ func handle(method string, params json.RawMessage) (any, bool) {
 		return map[string]any{
 			"protocolVersion": "2024-11-05",
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": "0.3.0"},
+			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": "0.4.0"},
 		}, true
 	case "tools/list":
 		return toolsListResult{Tools: []map[string]any{
 			{
 				"name":        "compile_resume",
-				"description": "Compile a tailored resume + cover letter from a job description and resume.json. Returns the text AND PDF links (Typst-rendered on the server).",
+				"description": "Compile a tailored resume + cover letter from a job description and resume.json. Returns the text AND audited PDF links (the CV is rendered with the cv.typ template and passes the typeset page-budget + ATS read-back audits).",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -437,11 +725,12 @@ func main() {
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			jsonResp(w, map[string]any{
-				"service":     "mcp-bountystash",
-				"status":      "ok",
-				"how":         "POST JSON-RPC 2.0: initialize / tools/list / tools/call",
-				"artifacts":   artifactsDir,
-				"public_url":  publicURL,
+				"service":    "mcp-bountystash",
+				"status":     "ok",
+				"how":        "POST JSON-RPC 2.0: initialize / tools/list / tools/call",
+				"artifacts":  artifactsDir,
+				"public_url": publicURL,
+				"pipeline":   "cv.json -> cv.typ (typst --pdf-standard ua-1) -> typeset budget -> ATS read-back",
 			}, 200)
 			return
 		}
