@@ -274,6 +274,15 @@ func buildCVJSON(r *Resume, jd string) (cvDoc, error) {
 	d.InlineDates = false
 	d.Site = r.Site
 	d.Links = r.Links
+	// Emit empty arrays, not null: cv.typ calls .at(0) on links and iterates
+	// the others, and JSON null is not an array ("type none has no method at").
+	if d.Links == nil {
+		d.Links = []string{}
+	}
+	d.Work = []cvWork{}
+	d.Projects = []cvProject{}
+	d.Education = []cvEducation{}
+	d.Stack = []cvStack{}
 
 	d.Profile.Name = r.Name
 	if r.Title != "" {
