@@ -169,7 +169,7 @@ func esc(s string) string {
 
 func resumeTypst(r *Resume, matched []string) string {
 	var b strings.Builder
-	b.WriteString("#set page(size: "a4", margin: 1.8cm)\n")
+	b.WriteString("#set page(size: \"a4\", margin: 1.8cm)\n")
 	b.WriteString("#set text(font: \"Libertinus\", size: 10.5pt)\n")
 	b.WriteString("#set par(leading: 1.15)\n\n")
 	fmt.Fprintf(&b, "#align(center)[text(19pt, weight: bold)[%s]]\n", esc(r.Name))
@@ -211,7 +211,7 @@ func resumeTypst(r *Resume, matched []string) string {
 
 func coverLetterTypst(r *Resume, cl string) string {
 	var b strings.Builder
-	b.WriteString("#set page(size: "a4", margin: 2cm)\n")
+	b.WriteString("#set page(size: \"a4\", margin: 2cm)\n")
 	b.WriteString("#set text(font: \"Libertinus\", size: 11pt)\n")
 	b.WriteString("#set par(leading: 1.3, first-line-indent: 0)\n\n")
 	fmt.Fprintf(&b, "#align(center)[text(16pt, weight: bold)[%s]]\n\n", esc(r.Name))
