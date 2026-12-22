@@ -65,8 +65,8 @@
   #v(2pt)
   #text(size: if compact { 7.4pt } else { 8.5pt }, fill: rgb("#374151"))[
     #p.handle • #p.location.split(" · ").at(0) \
-    #d.site • #d.links.at(0, default: "") \
-    #d.links.slice(1).join(" • ")
+    #d.site \
+    #if d.links.len() > 0 [ • #d.links.join(" • ") ]
   ]
 ]
 #if photo == none [
