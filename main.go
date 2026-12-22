@@ -1,11 +1,15 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -26,14 +30,14 @@ type Education struct {
 }
 
 type Resume struct {
-	Name      string     `json:"name"`
-	Email     string     `json:"email"`
-	Phone     string     `json:"phone"`
-	Location  string     `json:"location"`
-	Summary   string     `json:"summary"`
-	Work      []Work     `json:"work"`
+	Name      string      `json:"name"`
+	Email     string      `json:"email"`
+	Phone     string      `json:"phone"`
+	Location  string      `json:"location"`
+	Summary   string      `json:"summary"`
+	Work      []Work      `json:"work"`
 	Education []Education `json:"education"`
-	Skills    []string   `json:"skills"`
+	Skills    []string    `json:"skills"`
 }
 
 type CompileInput struct {
@@ -42,8 +46,31 @@ type CompileInput struct {
 }
 
 type CompileOutput struct {
-	Resume      string `json:"resume"`
-	CoverLetter string `json:"cover_letter"`
+	Resume         string `json:"resume"`
+	CoverLetter    string `json:"cover_letter"`
+	ResumePDF      string `json:"resume_pdf"`
+	CoverLetterPDF string `json:"cover_letter_pdf"`
+	PDFError       string `json:"pdf_error,omitempty"`
+}
+
+var (
+	artifactsDir = envOr("ARTIFACTS_DIR", "/opt/resume-mcp/artifacts")
+	publicURL    = strings.TrimSpace(os.Getenv("PUBLIC_URL"))
+)
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func newID(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%x", []byte(fmt.Sprintf("%d", os.Getpid())))
+	}
+	return hex.EncodeToString(b)
 }
 
 func parseResume(raw string) (*Resume, error) {
@@ -127,6 +154,103 @@ func matches(r *Resume, kws []string) []string {
 	return out
 }
 
+// esc escapes text for Typst markup so literal #, *, _, [ ] cannot break layout.
+func esc(s string) string {
+	r := strings.NewReplacer(
+		`\`, `\\`,
+		`#`, `\#`,
+		`*`, `\*`,
+		`_`, `\_`,
+		`[`, `\[`,
+		`]`, `\]`,
+	)
+	return r.Replace(s)
+}
+
+func resumeTypst(r *Resume, matched []string) string {
+	var b strings.Builder
+	b.WriteString("#set page(size: a4, margin: 1.8cm)\n")
+	b.WriteString("#set text(font: \"Libertinus\", size: 10.5pt)\n")
+	b.WriteString("#set par(leading: 1.15)\n\n")
+	fmt.Fprintf(&b, "#align(center)[text(19pt, weight: bold)[%s]]\n", esc(r.Name))
+	var contact []string
+	if r.Email != "" {
+		contact = append(contact, esc(r.Email))
+	}
+	if r.Phone != "" {
+		contact = append(contact, esc(r.Phone))
+	}
+	if r.Location != "" {
+		contact = append(contact, esc(r.Location))
+	}
+	if len(contact) > 0 {
+		fmt.Fprintf(&b, "#align(center)[%s]\n\n", strings.Join(contact, "  ·  "))
+	}
+	if r.Summary != "" {
+		fmt.Fprintf(&b, "#text(12pt, weight: bold)[Summary]\n%s\n\n", esc(r.Summary))
+	}
+	fmt.Fprintf(&b, "#text(12pt, weight: bold)[Skills]\n%s\n\n", esc(strings.Join(r.Skills, ", ")))
+	fmt.Fprintf(&b, "#text(12pt, weight: bold)[Experience]\n")
+	for _, w := range r.Work {
+		fmt.Fprintf(&b, "#text(11.5pt, weight: bold)[%s · %s]\n", esc(w.Title), esc(w.Company))
+		fmt.Fprintf(&b, "#text(9.5pt)[%s – %s]\n", esc(w.Start), esc(w.End))
+		for _, bl := range w.Bullets {
+			fmt.Fprintf(&b, "  - %s\n", esc(bl))
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "#text(12pt, weight: bold)[Education]\n")
+	for _, e := range r.Education {
+		fmt.Fprintf(&b, "  %s, %s (%s)\n", esc(e.Degree), esc(e.Institution), esc(e.Year))
+	}
+	if len(matched) > 0 {
+		fmt.Fprintf(&b, "\n#text(12pt, weight: bold)[Matched to posting]\n%s\n", esc(strings.Join(matched, ", ")))
+	}
+	return b.String()
+}
+
+func coverLetterTypst(r *Resume, cl string) string {
+	var b strings.Builder
+	b.WriteString("#set page(size: a4, margin: 2cm)\n")
+	b.WriteString("#set text(font: \"Libertinus\", size: 11pt)\n")
+	b.WriteString("#set par(leading: 1.3, first-line-indent: 0)\n\n")
+	fmt.Fprintf(&b, "#align(center)[text(16pt, weight: bold)[%s]]\n\n", esc(r.Name))
+	for _, para := range strings.Split(cl, "\n\n") {
+		para = strings.TrimSpace(para)
+		if para == "" {
+			continue
+		}
+		para = strings.ReplaceAll(para, "\n", " ")
+		fmt.Fprintf(&b, "%s\n\n", esc(para))
+	}
+	return b.String()
+}
+
+// renderPDF compiles a Typst source to PDF in the artifacts dir and returns a link.
+func renderPDF(kind, typ string) (string, error) {
+	if _, err := exec.LookPath("typst"); err != nil {
+		return "", fmt.Errorf("typst not installed on server")
+	}
+	if err := os.MkdirAll(artifactsDir, 0755); err != nil {
+		return "", err
+	}
+	id := newID(8)
+	typPath := filepath.Join(artifactsDir, id+"-"+kind+".typ")
+	pdfPath := filepath.Join(artifactsDir, id+"-"+kind+".pdf")
+	if err := os.WriteFile(typPath, []byte(typ), 0644); err != nil {
+		return "", err
+	}
+	cmd := exec.Command("typst", "compile", typPath, pdfPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("typst %s: %w: %s", kind, err, out)
+	}
+	rel := "/artifacts/" + filepath.Base(pdfPath)
+	if publicURL != "" {
+		return strings.TrimRight(publicURL, "/") + rel, nil
+	}
+	return rel, nil
+}
+
 func compileResume(in CompileInput) (*CompileOutput, error) {
 	r, err := parseResume(in.ResumeJSON)
 	if err != nil {
@@ -184,7 +308,19 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 		"I would welcome the chance to discuss how I can contribute to your team.\n\n" +
 		"Sincerely,\n" + r.Name
 
-	return &CompileOutput{Resume: sb.String(), CoverLetter: cl}, nil
+	out := &CompileOutput{Resume: sb.String(), CoverLetter: cl}
+	// Best-effort PDF artifacts: the text result still stands if Typst is missing/fails.
+	if rp, err := renderPDF("resume", resumeTypst(r, matched)); err == nil {
+		out.ResumePDF = rp
+	} else {
+		out.PDFError = "resume pdf: " + err.Error() + "; "
+	}
+	if cp, err := renderPDF("cover", coverLetterTypst(r, cl)); err == nil {
+		out.CoverLetterPDF = cp
+	} else {
+		out.PDFError += "cover pdf: " + err.Error() + "; "
+	}
+	return out, nil
 }
 
 type jsonRPC struct {
@@ -210,13 +346,13 @@ func handle(method string, params json.RawMessage) (any, bool) {
 		return map[string]any{
 			"protocolVersion": "2024-11-05",
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": "0.2.0"},
+			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": "0.3.0"},
 		}, true
 	case "tools/list":
 		return toolsListResult{Tools: []map[string]any{
 			{
 				"name":        "compile_resume",
-				"description": "Compile a tailored resume + cover letter from a job description and resume.json.",
+				"description": "Compile a tailored resume + cover letter from a job description and resume.json. Returns the text AND PDF links (Typst-rendered on the server).",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -281,13 +417,31 @@ func jsonResp(w http.ResponseWriter, v any, status int) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// serveArtifact exposes stored PDFs at /artifacts/<name>.pdf
+func serveArtifact(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.URL.Path)
+	if name == "." || name == "/" || strings.Contains(r.URL.Path, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	f := filepath.Join(artifactsDir, name)
+	if !strings.HasPrefix(filepath.Clean(f), filepath.Clean(artifactsDir)+string(os.PathSeparator)) {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, f)
+}
+
 func main() {
+	http.HandleFunc("/artifacts/", serveArtifact)
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			jsonResp(w, map[string]any{
-				"service": "mcp-bountystash",
-				"status":  "ok",
-				"how":     "POST JSON-RPC 2.0: initialize / tools/list / tools/call",
+				"service":     "mcp-bountystash",
+				"status":      "ok",
+				"how":         "POST JSON-RPC 2.0: initialize / tools/list / tools/call",
+				"artifacts":   artifactsDir,
+				"public_url":  publicURL,
 			}, 200)
 			return
 		}
