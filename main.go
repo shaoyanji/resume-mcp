@@ -91,7 +91,12 @@ type CompileOutput struct {
 var (
 	artifactsDir = envOr("ARTIFACTS_DIR", "/opt/resume-mcp/artifacts")
 	publicURL    = strings.TrimSpace(os.Getenv("PUBLIC_URL"))
-	typestBudget = 2 // cv.pdf is a two-page document; the typeset check enforces it
+	// typestBudget is the MAXIMUM page count for a CV (cv.pdf is two pages).
+	// The typeset rule is "no spillover, no over-budget": a one-page CV is fine,
+	// but a page that carries only a few lines (spillover) or a third page is a
+	// defect. Adapted from lib/typeset.nix, which fixes an exact budget for a
+	// curated document; the MCP allows any count up to the cap with the floor.
+	typestBudget = 2
 	minLastMM    = 40 // mm of content the final page must carry (not a spillover)
 )
 
@@ -371,8 +376,8 @@ func typesetCheck(workDir, source string, budget, minLast int) error {
 	if err := json.Unmarshal(out, &rep); err != nil {
 		return fmt.Errorf("typeset: bad report: %v", err)
 	}
-	if rep.Pages != budget {
-		return fmt.Errorf("typeset: made %d page(s), budget %d — tighten the copy or change the budget deliberately", rep.Pages, budget)
+	if rep.Pages > budget {
+		return fmt.Errorf("typeset: made %d page(s), over the %d-page budget", rep.Pages, budget)
 	}
 	if rep.Pages > 1 && rep.Last < float64(minLast) {
 		return fmt.Errorf("typeset: ends with %.0f mm on the last page (floor %d mm) — spillover, not a page", rep.Last, minLast)
