@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // The real CV template (lib/matt/cv.typ) is embedded so the MCP compiles the
@@ -54,25 +56,25 @@ type StackGroup struct {
 }
 
 type Resume struct {
-	Name        string      `json:"name"`
-	Email       string      `json:"email"`
-	Phone       string      `json:"phone"`
-	Location    string      `json:"location"`
-	Summary     string      `json:"summary"`
-	Work        []Work      `json:"work"`
-	Education   []Education `json:"education"`
-	Skills      []string    `json:"skills"`
+	Name      string      `json:"name"`
+	Email     string      `json:"email"`
+	Phone     string      `json:"phone"`
+	Location  string      `json:"location"`
+	Summary   string      `json:"summary"`
+	Work      []Work      `json:"work"`
+	Education []Education `json:"education"`
+	Skills    []string    `json:"skills"`
 	// Optional rich fields that let the output reach the cv.pdf spec; derived
 	// from the basic fields when absent.
-	Title      string      `json:"title,omitempty"`
-	Handle     string      `json:"handle,omitempty"`
-	Site       string      `json:"site,omitempty"`
-	Links      []string    `json:"links,omitempty"`
-	Projects   []Project   `json:"projects,omitempty"`
-	Stack      []StackGroup `json:"stack,omitempty"`
-	Languages  string      `json:"languages,omitempty"`
-	WorkAuth   string      `json:"workAuth,omitempty"`
-	Target     string      `json:"target,omitempty"`
+	Title     string       `json:"title,omitempty"`
+	Handle    string       `json:"handle,omitempty"`
+	Site      string       `json:"site,omitempty"`
+	Links     []string     `json:"links,omitempty"`
+	Projects  []Project    `json:"projects,omitempty"`
+	Stack     []StackGroup `json:"stack,omitempty"`
+	Languages string       `json:"languages,omitempty"`
+	WorkAuth  string       `json:"workAuth,omitempty"`
+	Target    string       `json:"target,omitempty"`
 }
 
 type CompileInput struct {
@@ -199,11 +201,11 @@ func matches(r *Resume, kws []string) []string {
 // ---- cv.json record (mirrors lib/matt/cv.typ's expected schema) ----
 
 type cvWork struct {
-	Title      string   `json:"title"`
-	Role       string   `json:"role"`
-	Period     string   `json:"period"`
-	Description string  `json:"description"`
-	Highlights []string `json:"highlights"`
+	Title       string   `json:"title"`
+	Role        string   `json:"role"`
+	Period      string   `json:"period"`
+	Description string   `json:"description"`
+	Highlights  []string `json:"highlights"`
 }
 
 type cvProject struct {
@@ -225,11 +227,11 @@ type cvStack struct {
 }
 
 type cvDoc struct {
-	Lang        string       `json:"lang"`
-	Pages       int          `json:"pages"`
-	InlineDates bool         `json:"inlineDates"`
-	Site        string       `json:"site"`
-	Links       []string     `json:"links"`
+	Lang        string   `json:"lang"`
+	Pages       int      `json:"pages"`
+	InlineDates bool     `json:"inlineDates"`
+	Site        string   `json:"site"`
+	Links       []string `json:"links"`
 	Profile     struct {
 		Name      string `json:"name"`
 		Title     string `json:"title"`
@@ -457,6 +459,74 @@ func atsCheck(pdfPath string, d cvDoc) error {
 	return nil
 }
 
+// activeKey, when set, makes renderCV/renderPDF write content-addressed
+// artifacts (<key>-resume.pdf / <key>-cover.pdf) instead of random IDs, so
+// identical inputs reuse the same PDF instead of re-generating/re-writing.
+var activeKey string
+
+func contentKey(in CompileInput) string {
+	h := sha256.New()
+	h.Write([]byte(in.JobDescription))
+	h.Write([]byte{0})
+	h.Write([]byte(in.ResumeJSON))
+	return hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+func pdfLink(name string) string {
+	rel := "/artifacts/" + name
+	if publicURL != "" {
+		return strings.TrimRight(publicURL, "/") + rel
+	}
+	return rel
+}
+
+// gcArtifacts trims tmpfs artifacts: deletes files older than maxAge, and when
+// total exceeds maxBytes deletes oldest-first until under cap. Server-side
+// hygiene so no artifact trash accumulates on a host with no persistent storage.
+func gcArtifacts(maxAge time.Duration, maxBytes int64) {
+	entries, err := os.ReadDir(artifactsDir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	type item struct {
+		name string
+		age  time.Duration
+		size int64
+	}
+	var items []item
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if !strings.HasSuffix(n, ".pdf") && !strings.HasSuffix(n, ".typ") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		items = append(items, item{n, now.Sub(info.ModTime()), info.Size()})
+		total += info.Size()
+		if items[len(items)-1].age > maxAge {
+			os.Remove(filepath.Join(artifactsDir, n))
+			total -= info.Size()
+		}
+	}
+	if maxBytes > 0 && total > maxBytes {
+		sort.Slice(items, func(i, j int) bool { return items[i].age > items[j].age }) // oldest first
+		for _, it := range items {
+			if total <= maxBytes {
+				break
+			}
+			os.Remove(filepath.Join(artifactsDir, it.name))
+			total -= it.size
+		}
+	}
+}
+
 // renderCV compiles the embedded cv.typ against a generated cv.json record and
 // runs the audited pipeline (typeset budget + ATS read-back) before returning a
 // link. On any audit failure it returns the defect and no link, so a defective
@@ -502,7 +572,11 @@ func renderCV(r *Resume, jd string) (string, error) {
 	if err := os.MkdirAll(artifactsDir, 0755); err != nil {
 		return "", err
 	}
-	name := newID(8) + "-resume.pdf"
+	stem := newID(8)
+	if activeKey != "" {
+		stem = activeKey
+	}
+	name := stem + "-resume.pdf"
 	dst := filepath.Join(artifactsDir, name)
 	in, err := os.Open(pdf)
 	if err != nil {
@@ -537,6 +611,9 @@ func renderPDF(kind, typ string) (string, error) {
 		return "", err
 	}
 	id := newID(8)
+	if activeKey != "" {
+		id = activeKey
+	}
 	typPath := filepath.Join(artifactsDir, id+"-"+kind+".typ")
 	pdfPath := filepath.Join(artifactsDir, id+"-"+kind+".pdf")
 	if err := os.WriteFile(typPath, []byte(typ), 0644); err != nil {
@@ -640,14 +717,23 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 		"Sincerely,\n" + r.Name
 
 	out := &CompileOutput{Resume: sb.String(), CoverLetter: cl}
-	// The CV PDF is the audited artifact (cv.typ + typeset + ATS). The cover
-	// letter is a simple PDF; text results stand if Typst is missing/fails.
-	if rp, err := renderCV(r, in.JobDescription); err == nil {
+	// Content-addressed cache: identical (job_description, resume_json) reuse the
+	// cached PDFs instead of re-generating/re-writing them. The CV PDF is the
+	// audited artifact (cv.typ + typeset + ATS); the cover is a simple PDF.
+	activeKey = contentKey(in)
+	defer func() { activeKey = "" }()
+	resPath := filepath.Join(artifactsDir, activeKey+"-resume.pdf")
+	covPath := filepath.Join(artifactsDir, activeKey+"-cover.pdf")
+	if _, err := os.Stat(resPath); err == nil {
+		out.ResumePDF = pdfLink(activeKey + "-resume.pdf")
+	} else if rp, err := renderCV(r, in.JobDescription); err == nil {
 		out.ResumePDF = rp
 	} else {
 		out.PDFError = "resume pdf (audited): " + err.Error() + "; "
 	}
-	if cp, err := renderPDF("cover", coverLetterTypst(r, cl)); err == nil {
+	if _, err := os.Stat(covPath); err == nil {
+		out.CoverLetterPDF = pdfLink(activeKey + "-cover.pdf")
+	} else if cp, err := renderPDF("cover", coverLetterTypst(r, cl)); err == nil {
 		out.CoverLetterPDF = cp
 	} else {
 		out.PDFError += "cover pdf: " + err.Error() + "; "
@@ -705,7 +791,7 @@ func handle(method string, params json.RawMessage) (any, bool) {
 		}}, true
 	case "tools/call":
 		var p struct {
-			Name     string          `json:"name"`
+			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
@@ -803,5 +889,14 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
+	// GC tmpfs artifacts: age-based eviction + size cap (server-side hygiene).
+	go func() {
+		gcArtifacts(24*time.Hour, 256<<20)
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for range t.C {
+			gcArtifacts(24*time.Hour, 256<<20)
+		}
+	}()
 	http.ListenAndServe(":"+port, nil)
 }
