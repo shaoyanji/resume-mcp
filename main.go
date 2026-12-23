@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -101,10 +102,25 @@ type CompileInput struct {
 	Language string `json:"language,omitempty"`
 	Filename string `json:"filename,omitempty"` // optional: overrides the per-language default
 	Refresh  bool   `json:"refresh,omitempty"`  // bypass the gist cache
-	// Deprecated test override: an inline resume payload. Never required and
-	// never needed for Gemini — the handler only uses it when non-empty.
+	// Inline resume: a JSON Resume document that replaces the gist source for
+	// this call (a tailored copy, a hand-built variant). Optional; when set the
+	// gist is not read.
 	ResumeJSON    string `json:"resume_json,omitempty"`
 	resumeJSONSet bool   // resume_json present and non-null
+	// Tailoring: a merge patch (RFC 7386) applied over the resolved resume —
+	// objects merge, null deletes, other values replace. {"basics":{"label":
+	// "Engineering Manager"}} moves the CV's title line without touching the
+	// gist. Accepts an object or a JSON-encoded string.
+	ResumeOverrides json.RawMessage `json:"resume_overrides,omitempty"`
+	overridesSet    bool
+	// Tailoring: entries prepended to array fields (work, projects, skills,
+	// education) or merged into object fields, so a new project or role is the
+	// first one a screener reads without rewriting the array. Object or string.
+	ResumeInsert json.RawMessage `json:"resume_insert,omitempty"`
+	insertSet    bool
+	// A finished cover letter body (plain text, paragraphs split on blank
+	// lines). Replaces the generated boilerplate; blank uses the generated one.
+	CoverLetter string `json:"cover_letter,omitempty"`
 }
 
 // UnmarshalJSON accepts resume_json as a JSON string (the documented form) or
@@ -112,13 +128,16 @@ type CompileInput struct {
 // hand a structured argument where a JSON-encoded string was declared.
 func (c *CompileInput) UnmarshalJSON(b []byte) error {
 	var raw struct {
-		GitHubHandle   string          `json:"github_handle"`
-		JobDescription string          `json:"job_description"`
-		GistID         string          `json:"gist_id"`
-		Language       string          `json:"language"`
-		Filename       string          `json:"filename"`
-		Refresh        bool            `json:"refresh"`
-		ResumeJSON     json.RawMessage `json:"resume_json"`
+		GitHubHandle    string          `json:"github_handle"`
+		JobDescription  string          `json:"job_description"`
+		GistID          string          `json:"gist_id"`
+		Language        string          `json:"language"`
+		Filename        string          `json:"filename"`
+		Refresh         bool            `json:"refresh"`
+		ResumeJSON      json.RawMessage `json:"resume_json"`
+		ResumeOverrides json.RawMessage `json:"resume_overrides"`
+		ResumeInsert    json.RawMessage `json:"resume_insert"`
+		CoverLetter     string          `json:"cover_letter"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
@@ -129,6 +148,17 @@ func (c *CompileInput) UnmarshalJSON(b []byte) error {
 	c.Language = raw.Language
 	c.Filename = raw.Filename
 	c.Refresh = raw.Refresh
+	c.CoverLetter = raw.CoverLetter
+	if v, ok, err := jsonArg(raw.ResumeOverrides); err != nil {
+		return fmt.Errorf("resume_overrides: %w", err)
+	} else if ok {
+		c.ResumeOverrides, c.overridesSet = v, true
+	}
+	if v, ok, err := jsonArg(raw.ResumeInsert); err != nil {
+		return fmt.Errorf("resume_insert: %w", err)
+	} else if ok {
+		c.ResumeInsert, c.insertSet = v, true
+	}
 	rj := strings.TrimSpace(string(raw.ResumeJSON))
 	switch {
 	case rj == "" || rj == "null":
@@ -167,6 +197,15 @@ type CompileOutput struct {
 	// (never a silent substitution of some other resume).
 	Error           string `json:"error,omitempty"`
 	GistLookupStage string `json:"gist_lookup_stage,omitempty"`
+	// Tailoring provenance: the top-level keys resume_overrides replaced and
+	// resume_insert added, and where the cover letter text came from.
+	OverridesApplied  []string `json:"overrides_applied,omitempty"`
+	InsertedEntries   []string `json:"inserted_entries,omitempty"`
+	CoverLetterSource string   `json:"cover_letter_source,omitempty"` // "generated" | "caller"
+	// ATS screen of the compiled resume against job_description, same formula
+	// as score_resume; set only when a posting was given.
+	AtsScore int    `json:"ats_score,omitempty"`
+	AtsBand  string `json:"ats_band,omitempty"`
 }
 
 // version is stamped by the release build (-X main.version=vX.Y.Z).
@@ -190,6 +229,40 @@ func envOr(k, def string) string {
 	}
 	return def
 }
+
+// envDuration/envBytes read a numeric knob from the environment and fall back
+// to a default when it is missing or unusable — a typo must not disable GC.
+func envDuration(k string, def time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return def
+}
+
+func envBytes(k string, def int64) int64 {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// Artifact hygiene. The PDFs live on tmpfs (ARTIFACTS_DIR=/dev/shm/...), so
+// they must not accumulate. Defaults are sized from the host: /dev/shm is
+// 481 MiB, the service writes ~7 CVs a day (1.1 MB for the two-page German CV,
+// ~60 KB for the English one), so the steady state is ~10 MiB and the byte cap
+// binds only after a burst. A 15-minute sweep bounds the extra lifetime of a
+// dead artifact to the sweep interval — a full readdir of a few hundred files,
+// cheaper than tracking every artifact on the hot path. Override with
+// ARTIFACT_TTL, ARTIFACT_MAX_BYTES (bytes), GC_INTERVAL.
+var (
+	artifactTTL      = envDuration("ARTIFACT_TTL", 24*time.Hour)
+	artifactMaxBytes = envBytes("ARTIFACT_MAX_BYTES", 64<<20)
+	gcInterval       = envDuration("GC_INTERVAL", 15*time.Minute)
+)
 
 func newID(n int) string {
 	b := make([]byte, n)
@@ -339,6 +412,11 @@ type jsonResume struct {
 	Stack      []skillEntry          `json:"stack"`
 	Languages  []langEntry           `json:"languages"`
 	Projects   []jsonResumeProject   `json:"projects"`
+	// Optional top-level fields of the flat/MCP shape; an override can set
+	// them (e.g. a target line for one posting) without rewriting the basics.
+	Handle   string `json:"handle"`
+	Target   string `json:"target"`
+	WorkAuth string `json:"workAuth"`
 }
 
 // dateAsGiven returns the caller's date exactly as supplied. A faithful
@@ -405,6 +483,9 @@ func (jr *jsonResume) toResume() *Resume {
 		Title:     pick(jr.Basics.Label, jr.Basics.Title, jr.Basics.Headline),
 		Image:     strings.TrimSpace(jr.Basics.Image),
 		Signature: strings.TrimSpace(jr.Basics.Signature),
+		Handle:    strings.TrimSpace(jr.Handle),
+		Target:    strings.TrimSpace(jr.Target),
+		WorkAuth:  strings.TrimSpace(jr.WorkAuth),
 	}
 	if u := bareURL(jr.Basics.URL); u != "" {
 		r.Site = u
@@ -592,7 +673,7 @@ func keywords(jd string) []string {
 		"have": true, "has": true, "not": true, "all": true, "any": true,
 		"via": true, "per": true, "etc": true,
 	}
-	re := regexp.MustCompile(`\b[a-z0-9][a-z0-9+#._-]*\b`)
+	re := regexp.MustCompile(`\b[a-z0-9][a-z0-9+#._/-]*\b`)
 	lower := strings.ToLower(jd)
 	for _, w := range re.FindAllString(lower, -1) {
 		if len(w) < 2 || stop[w] {
@@ -1019,6 +1100,8 @@ func contentKey(in CompileInput) string {
 	h.Write([]byte(sha256Hex(in.JobDescription)))
 	h.Write([]byte{0})
 	h.Write([]byte(sha256Hex(in.ResumeJSON)))
+	h.Write([]byte{0})
+	h.Write([]byte(sha256Hex(in.CoverLetter)))
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
@@ -1033,12 +1116,15 @@ func pdfLink(name string) string {
 // gcArtifacts trims tmpfs artifacts: deletes files older than maxAge, and when
 // total exceeds maxBytes deletes oldest-first until under cap. Server-side
 // hygiene so no artifact trash accumulates on a host with no persistent storage.
-func gcArtifacts(maxAge time.Duration, maxBytes int64) {
+// Returns the files removed and the bytes freed.
+func gcArtifacts(maxAge time.Duration, maxBytes int64) (int, int64) {
 	entries, err := os.ReadDir(artifactsDir)
 	if err != nil {
-		return
+		return 0, 0
 	}
 	now := time.Now()
+	var removed int
+	var freed int64
 	type item struct {
 		name string
 		age  time.Duration
@@ -1051,6 +1137,8 @@ func gcArtifacts(maxAge time.Duration, maxBytes int64) {
 			continue
 		}
 		n := e.Name()
+		// Only what this server writes: the PDFs it serves and the .typ
+		// sources older versions left beside them.
 		if !strings.HasSuffix(n, ".pdf") && !strings.HasSuffix(n, ".typ") {
 			continue
 		}
@@ -1058,12 +1146,16 @@ func gcArtifacts(maxAge time.Duration, maxBytes int64) {
 		if err != nil {
 			continue
 		}
-		items = append(items, item{n, now.Sub(info.ModTime()), info.Size()})
-		total += info.Size()
-		if items[len(items)-1].age > maxAge {
-			os.Remove(filepath.Join(artifactsDir, n))
-			total -= info.Size()
+		age := now.Sub(info.ModTime())
+		if age > maxAge {
+			if err := os.Remove(filepath.Join(artifactsDir, n)); err == nil {
+				removed++
+				freed += info.Size()
+			}
+			continue
 		}
+		items = append(items, item{n, age, info.Size()})
+		total += info.Size()
 	}
 	if maxBytes > 0 && total > maxBytes {
 		sort.Slice(items, func(i, j int) bool { return items[i].age > items[j].age }) // oldest first
@@ -1071,10 +1163,18 @@ func gcArtifacts(maxAge time.Duration, maxBytes int64) {
 			if total <= maxBytes {
 				break
 			}
-			os.Remove(filepath.Join(artifactsDir, it.name))
-			total -= it.size
+			if err := os.Remove(filepath.Join(artifactsDir, it.name)); err == nil {
+				removed++
+				freed += it.size
+				total -= it.size
+			}
 		}
 	}
+	if removed > 0 {
+		log.Printf("gc artifacts: removed=%d freed_bytes=%d remaining_bytes=%d ttl=%s cap_bytes=%d",
+			removed, freed, total, maxAge, maxBytes)
+	}
+	return removed, freed
 }
 
 // renderCV compiles the embedded cv.typ against a generated cv.json record and
@@ -1175,8 +1275,15 @@ func renderPDF(kind, typ string) (string, error) {
 	if activeKey != "" {
 		id = activeKey
 	}
-	typPath := filepath.Join(artifactsDir, id+"-"+kind+".typ")
-	pdfPath := filepath.Join(artifactsDir, id+"-"+kind+".pdf")
+	// Compile in a scratch dir: the .typ source is build litter and would be
+	// served from /artifacts/ like any other file; only the PDF is published.
+	work, err := os.MkdirTemp("", "resume-pdf-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(work)
+	typPath := filepath.Join(work, id+"-"+kind+".typ")
+	pdfPath := filepath.Join(work, id+"-"+kind+".pdf")
 	if err := os.WriteFile(typPath, []byte(typ), 0644); err != nil {
 		return "", err
 	}
@@ -1185,7 +1292,15 @@ func renderPDF(kind, typ string) (string, error) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("typst %s: %w: %s", kind, err, out)
 	}
-	rel := "/artifacts/" + filepath.Base(pdfPath)
+	pdf, err := os.ReadFile(pdfPath)
+	if err != nil {
+		return "", err
+	}
+	dst := filepath.Join(artifactsDir, id+"-"+kind+".pdf")
+	if err := os.WriteFile(dst, pdf, 0644); err != nil {
+		return "", err
+	}
+	rel := "/artifacts/" + filepath.Base(dst)
 	if publicURL != "" {
 		return strings.TrimRight(publicURL, "/") + rel, nil
 	}
@@ -1279,7 +1394,10 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 		}
 	}
 	var cl string
-	if lang == "de" {
+	if c := strings.TrimSpace(in.CoverLetter); c != "" {
+		// A caller-written letter wins over the generated boilerplate.
+		cl = c
+	} else if lang == "de" {
 		cl = "Sehr geehrte Damen und Herren,\n\n"
 		cl += "ich bewerbe mich auf die in Ihrer Ausschreibung beschriebene Stelle. Meine Kenntnisse in " +
 			strings.Join(r.Skills, ", ") + " passen gut zu den Anforderungen"
@@ -1307,6 +1425,13 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 		UsedDefaultResume: false,
 		SourceSHA256:      sha256Hex(in.ResumeJSON),
 		SourceBytes:       len(in.ResumeJSON),
+		CoverLetterSource: map[bool]string{true: "caller", false: "generated"}[strings.TrimSpace(in.CoverLetter) != ""],
+	}
+	// The ATS screen of the document that was just compiled, when the caller
+	// gave a posting: the same formula score_resume reports in full.
+	if strings.TrimSpace(in.JobDescription) != "" {
+		sc := scoreResume(r, in.JobDescription)
+		out.AtsScore, out.AtsBand = sc.Score, sc.Band
 	}
 	// Optional asset fields never fail the compile: nothing is fetched (the
 	// compile is offline). An external basics.image / basics.signature URL is
@@ -1350,6 +1475,58 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	return out, nil
 }
 
+// prepareResume resolves the effective resume document for a tool call: the
+// gist named by github_handle (or gist_id), or an inline resume_json, with
+// resume_overrides (merge patch) and resume_insert (prepend) applied on top.
+// The effective document is written into in.ResumeJSON, so the compiled
+// record, its sha256 and the artifact key all describe what was actually
+// compiled. Returns provenance for the response, or a structured error.
+func prepareResume(in *CompileInput) (*CompileOutput, *CompileOutput) {
+	prov := &CompileOutput{GitHubHandle: in.GitHubHandle, SourceType: "inline"}
+	if in.resumeJSONSet && strings.TrimSpace(in.ResumeJSON) == "" {
+		return nil, &CompileOutput{Status: "error", Error: "resume_json was provided but is empty; omit it and pass github_handle", GitHubHandle: in.GitHubHandle, GistLookupStage: "input"}
+	}
+	if !in.resumeJSONSet {
+		// en reads resume.json, de reads lebenslauf.json (from the same user
+		// gist listing); an explicit filename overrides.
+		in.Filename = resumeFilename(in.Language, in.Filename)
+		s, gerr := resolveResumeFromGist(in.GitHubHandle, in.GistID, in.Filename, in.Refresh)
+		if gerr != nil {
+			log.Printf("resume source: gist lookup failed stage=%s handle=%q gist_id=%q: %s", gerr.Stage, in.GitHubHandle, in.GistID, gerr.Msg)
+			return nil, &CompileOutput{Status: "error", Error: gerr.Msg, GitHubHandle: in.GitHubHandle, GistLookupStage: gerr.Stage}
+		}
+		in.ResumeJSON = s.Content
+		prov.SourceType = "gist"
+		prov.SourceGistID = s.GistID
+		prov.FetchedAt = s.FetchedAt.UTC().Format(time.RFC3339)
+		log.Printf("resume source: gist handle=%q gist_id=%s file=%s sha256=%s fetched_at=%s bytes=%d",
+			s.Handle, s.GistID, s.Filename, s.SHA256[:12], s.FetchedAt.UTC().Format(time.RFC3339), len(s.Content))
+	} else {
+		log.Printf("resume source: inline resume_json_bytes=%d sha256=%s", len(in.ResumeJSON), sha256Hex(in.ResumeJSON)[:12])
+	}
+	eff, okKeys, insKeys, err := applyTailoring(in.ResumeJSON, in.ResumeOverrides, in.ResumeInsert)
+	if err != nil {
+		return nil, &CompileOutput{Status: "error", Error: "resume_overrides/resume_insert: " + err.Error(), GitHubHandle: in.GitHubHandle, GistLookupStage: "input"}
+	}
+	in.ResumeJSON = eff
+	prov.OverridesApplied = okKeys
+	prov.InsertedEntries = insKeys
+	return prov, nil
+}
+
+// copyProvenance moves the resolved source fields onto a response.
+func copyProvenance(dst, prov *CompileOutput) {
+	dst.SourceType = prov.SourceType
+	dst.SourceGistID = prov.SourceGistID
+	dst.FetchedAt = prov.FetchedAt
+	if len(prov.OverridesApplied) > 0 {
+		dst.OverridesApplied = prov.OverridesApplied
+	}
+	if len(prov.InsertedEntries) > 0 {
+		dst.InsertedEntries = prov.InsertedEntries
+	}
+}
+
 type jsonRPC struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -1384,8 +1561,9 @@ func toolError(text string) map[string]any {
 // handle dispatches one JSON-RPC method. It returns (result, nil) on success or
 // (nil, rpcError) for protocol-level errors. Tool failures are results with
 // isError set, never protocol errors.
-// structuredJSON renders a CompileOutput as the tool result text.
-func structuredJSON(o *CompileOutput) string {
+// structuredJSON renders a structured tool result (CompileOutput, ScoreOutput)
+// as the tool result text.
+func structuredJSON(o any) string {
 	b, _ := json.Marshal(o)
 	return string(b)
 }
@@ -1408,10 +1586,15 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": version},
 			"instructions": "compile_resume needs only github_handle: the server resolves that GitHub user's resume.json " +
 				"from their Gist (JSON Resume v1.0.0) and compiles it into an audited CV + cover-letter PDF. Optional: " +
-				"job_description (tailor when given), language (\"en\" default reads resume.json; \"de\" reads lebenslauf.json and " +
-				"renders the German CV with the portrait), gist_id, filename, refresh (bypass the gist cache). " +
-				"The compiler is offline and never fetches URLs: basics.image / basics.signature are skipped with a warning — " +
-				"do NOT try to fetch or open those URLs yourself, and do not paste a resume payload.",
+				"job_description (tailor when given; the response carries ats_score / ats_band), language (\"en\" default reads " +
+				"resume.json; \"de\" reads lebenslauf.json and renders the German CV with the portrait), gist_id, filename, " +
+				"refresh (bypass the gist cache). Tailor without touching the gist: resume_overrides (merge patch, e.g. " +
+				"{\"basics\":{\"label\":\"Engineering Manager\"}} moves the CV title between engineering, manager and finance " +
+				"roles; null deletes a key), resume_insert (prepend work/project/skill entries), resume_json (a complete inline " +
+				"resume instead of the gist), cover_letter (your own letter text). score_resume scores a resume against a " +
+				"posting (0-100: keyword coverage, content, ATS structure, best practices) and lists the missing keywords — " +
+				"call it before and after tailoring. The compiler is offline and never fetches URLs: basics.image / " +
+				"basics.signature are skipped with a warning — do NOT try to fetch or open those URLs yourself.",
 		}, nil
 	case "tools/list":
 		return toolsListResult{Tools: []map[string]any{
@@ -1420,23 +1603,53 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				"description": "Compile a resume + cover letter for a GitHub user. Required: github_handle — the server resolves " +
 					"that user's resume.json from their GitHub Gist (JSON Resume v1.0.0) and compiles it into an audited CV + " +
 					"cover-letter PDF (cv.typ template, typeset page-budget + ATS read-back audits). Optional: job_description " +
-					"(tailor when given; omit for a general compile), language (\"en\" default resume.json, \"de\" lebenslauf.json " +
-					"with the German CV and portrait), gist_id (pick a specific gist), filename (default " +
-					"resume.json), refresh (bypass the gist cache). The compiler is offline: basics.image / basics.signature " +
-					"are skipped with a warning and never fetched — do NOT fetch those URLs yourself. resume_json is a " +
-					"deprecated inline override for tests only; prefer github_handle.",
+					"(tailor when given; the response carries ats_score / ats_band), language (\"en\" default resume.json, \"de\" lebenslauf.json " +
+					"with the German CV and portrait), gist_id (pick a specific gist), filename (default resume.json), refresh " +
+					"(bypass the gist cache). Tailor without editing the gist: resume_overrides (merge patch, e.g. " +
+					"{\"basics\":{\"label\":\"Engineering Manager\"}} to move the CV title between engineering, manager and finance " +
+					"roles, or null to delete a key), resume_insert (prepend work / project / skill entries), resume_json (a " +
+					"complete inline resume document instead of the gist), cover_letter (your own letter text instead of the " +
+					"generated one). The compiler is offline: basics.image / basics.signature are skipped with a warning and " +
+					"never fetched — do NOT fetch those URLs yourself.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"github_handle":   map[string]any{"type": "string", "description": "GitHub handle whose resume.json Gist to compile (e.g. \"shaoyanji\")."},
-						"job_description": map[string]any{"type": "string", "description": "Optional. The job posting text; when given the CV is tailored to it."},
+						"job_description": map[string]any{"type": "string", "description": "Optional. The job posting text; when given the CV is tailored to it and the response carries ats_score / ats_band."},
 						"language":        map[string]any{"type": "string", "enum": []string{"en", "de"}, "description": "Optional. Resume language: \"en\" (default, reads resume.json) or \"de\" (reads lebenslauf.json and renders the German CV with the portrait)."},
 						"gist_id":         map[string]any{"type": "string", "description": "Optional. A specific Gist id to use instead of listing the handle's gists."},
 						"filename":        map[string]any{"type": "string", "description": "Optional. Gist file name to read; default \"resume.json\"."},
 						"refresh":         map[string]any{"type": "boolean", "description": "Optional. Bypass the gist cache and re-fetch from GitHub."},
-						"resume_json":     map[string]any{"type": "string", "description": "Deprecated test override: an inline JSON Resume document. Use github_handle instead."},
+						"resume_overrides": map[string]any{"type": "object", "description": "Optional. JSON merge patch (RFC 7386) applied over the resolved resume: objects merge, null deletes a key, other values replace. E.g. {\"basics\":{\"label\":\"Engineering Manager\"}} changes the CV title line, {\"basics\":{\"summary\":\"...\"}} rewrites the profile. Applied to the gist copy in memory only — the gist is not modified. An object or a JSON-encoded string."},
+						"resume_insert":    map[string]any{"type": "object", "description": "Optional. Entries prepended to array fields (work, projects, skills, education) or merged into objects, e.g. {\"projects\":[{...}]} puts a new project first (the CV shows the first six). An object or a JSON-encoded string."},
+						"resume_json":     map[string]any{"type": "string", "description": "Optional. A complete inline JSON Resume document used instead of the gist (a tailored copy or hand-built variant). An object or a JSON-encoded string."},
+						"cover_letter":    map[string]any{"type": "string", "description": "Optional. A finished cover letter body (plain text); replaces the generated boilerplate. Include your own salutation and sign-off."},
 					},
 					"required": []string{"github_handle"},
+				},
+			},
+			{
+				"name": "score_resume",
+				"description": "Score a resume against a job description the way an ATS screen would: 0-100 with a breakdown — " +
+					"keyword coverage of the posting's significant terms (45), content and measurable impact (20), ATS structure " +
+					"(20), resume best practices (15) — plus the matched and missing keywords and per-rule findings. Deterministic " +
+					"heuristic, no LLM: the same resume and posting always score the same. Same resolution as compile_resume " +
+					"(github_handle gist, optional language/gist_id/filename/refresh, resume_overrides, resume_insert, resume_json). " +
+					"Call it before and after tailoring to see what moved.",
+				"inputSchema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"github_handle":    map[string]any{"type": "string", "description": "GitHub handle whose resume.json Gist to score."},
+						"job_description":  map[string]any{"type": "string", "description": "The job posting text the resume is scored against (required)."},
+						"language":         map[string]any{"type": "string", "enum": []string{"en", "de"}, "description": "Optional. \"en\" (default) scores resume.json; \"de\" scores lebenslauf.json."},
+						"gist_id":          map[string]any{"type": "string", "description": "Optional. A specific Gist id."},
+						"filename":         map[string]any{"type": "string", "description": "Optional. Gist file name; default resume.json (lebenslauf.json for de)."},
+						"refresh":          map[string]any{"type": "boolean", "description": "Optional. Bypass the gist cache."},
+						"resume_overrides": map[string]any{"type": "object", "description": "Optional. JSON merge patch applied over the resume before scoring (same semantics as compile_resume)."},
+						"resume_insert":    map[string]any{"type": "object", "description": "Optional. Entries prepended before scoring (same semantics as compile_resume)."},
+						"resume_json":      map[string]any{"type": "string", "description": "Optional. A complete inline resume document to score instead of the gist."},
+					},
+					"required": []string{"github_handle", "job_description"},
 				},
 			},
 			{
@@ -1495,33 +1708,14 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				return toolError("bad arguments: " + err.Error()), nil
 			}
 			in.Language = normalizeLang(in.Language, in.Filename)
-			var src *gistSource
-			if in.resumeJSONSet && strings.TrimSpace(in.ResumeJSON) == "" {
-				return toolError(structuredJSON(&CompileOutput{Status: "error", Error: "resume_json was provided but is empty; omit it and pass github_handle", GitHubHandle: in.GitHubHandle, GistLookupStage: "input"})), nil
+			prov, eo := prepareResume(&in)
+			if eo != nil {
+				return toolError(structuredJSON(eo)), nil
 			}
-			// The GitHub Gist is the resume's home: resolve it from github_handle
-			// (or gist_id). resume_json is a deprecated inline override only.
-			if !in.resumeJSONSet {
-				// en reads resume.json, de reads lebenslauf.json (from the same
-				// user gist listing); an explicit filename overrides.
-				in.Filename = resumeFilename(in.Language, in.Filename)
-				s, gerr := resolveResumeFromGist(in.GitHubHandle, in.GistID, in.Filename, in.Refresh)
-				if gerr != nil {
-					log.Printf("compile_resume: gist lookup failed stage=%s handle=%q gist_id=%q: %s", gerr.Stage, in.GitHubHandle, in.GistID, gerr.Msg)
-					return toolError(structuredJSON(&CompileOutput{Status: "error", Error: gerr.Msg, GitHubHandle: in.GitHubHandle, GistLookupStage: gerr.Stage})), nil
-				}
-				src = s
-				in.ResumeJSON = s.Content
-			}
-			if src != nil {
-				log.Printf("compile_resume: source=gist handle=%q gist_id=%s file=%s sha256=%s fetched_at=%s bytes=%d",
-					src.Handle, src.GistID, src.Filename, src.SHA256[:12], src.FetchedAt.UTC().Format(time.RFC3339), len(src.Content))
-			} else {
-				log.Printf("compile_resume: source=inline resume_json_bytes=%d sha256=%s", len(in.ResumeJSON), sha256Hex(in.ResumeJSON)[:12])
-			}
-			log.Printf("compile_resume: lang=%s jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t",
+			log.Printf("compile_resume: lang=%s jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t overrides=%v inserts=%v",
 				in.Language, len(in.JobDescription), len(in.ResumeJSON),
-				strings.Contains(in.ResumeJSON, `"image"`), strings.Contains(in.ResumeJSON, `"signature"`))
+				strings.Contains(in.ResumeJSON, `"image"`), strings.Contains(in.ResumeJSON, `"signature"`),
+				prov.OverridesApplied, prov.InsertedEntries)
 			out, err := compileResume(in)
 			if err != nil {
 				// Structured failure: parse_error + source sha of the payload —
@@ -1535,25 +1729,42 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 					GitHubHandle: in.GitHubHandle,
 					Warnings:     []string{"resume_json was not compiled; no PDF was produced"},
 				}
-				if src != nil {
-					eo.SourceType = "gist"
-					eo.SourceGistID = src.GistID
-					eo.FetchedAt = src.FetchedAt.UTC().Format(time.RFC3339)
-				} else {
-					eo.SourceType = "inline"
-				}
+				copyProvenance(eo, prov)
 				return toolError(structuredJSON(eo)), nil
 			}
 			out.Status = "ok"
 			out.GitHubHandle = in.GitHubHandle
-			if src != nil {
-				out.SourceType = "gist"
-				out.SourceGistID = src.GistID
-				out.FetchedAt = src.FetchedAt.UTC().Format(time.RFC3339)
-			} else {
-				out.SourceType = "inline"
-			}
+			copyProvenance(out, prov)
 			return toolResult(structuredJSON(out)), nil
+		case "score_resume":
+			var in CompileInput
+			if err := json.Unmarshal(p.Arguments, &in); err != nil {
+				log.Printf("score_resume: bad arguments: %v", err)
+				return toolError("bad arguments: " + err.Error()), nil
+			}
+			in.Language = normalizeLang(in.Language, in.Filename)
+			prov, eo := prepareResume(&in)
+			if eo != nil {
+				return toolError(structuredJSON(&ScoreOutput{Status: "error", Error: eo.Error, GitHubHandle: eo.GitHubHandle, GistLookupStage: eo.GistLookupStage})), nil
+			}
+			if strings.TrimSpace(in.JobDescription) == "" {
+				return toolError(structuredJSON(&ScoreOutput{Status: "error", Error: "job_description is required: the ATS score is a match against a posting", GitHubHandle: in.GitHubHandle, GistLookupStage: "input"})), nil
+			}
+			r, err := parseResume(in.ResumeJSON)
+			if err != nil {
+				so := &ScoreOutput{Status: "error", Error: "bad resume_json: " + err.Error(), ParseError: err.Error(), GitHubHandle: in.GitHubHandle}
+				so.SourceSHA256, so.SourceType = sha256Hex(in.ResumeJSON), prov.SourceType
+				return toolError(structuredJSON(so)), nil
+			}
+			so := scoreResume(r, in.JobDescription)
+			so.GitHubHandle = in.GitHubHandle
+			so.SourceType = prov.SourceType
+			so.SourceGistID = prov.SourceGistID
+			so.SourceSHA256 = sha256Hex(in.ResumeJSON)
+			so.FetchedAt = prov.FetchedAt
+			so.OverridesApplied = prov.OverridesApplied
+			so.InsertedEntries = prov.InsertedEntries
+			return toolResult(structuredJSON(so)), nil
 		case "hello":
 			var p2 struct {
 				Name string `json:"name"`
@@ -1591,6 +1802,12 @@ func serveArtifact(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// Only the PDFs this server publishes are public; anything else in the
+	// directory (.typ sources older versions wrote) is not an artifact.
+	if !strings.HasSuffix(name, ".pdf") {
+		http.NotFound(w, r)
+		return
+	}
 	f := filepath.Join(artifactsDir, name)
 	if !strings.HasPrefix(filepath.Clean(f), filepath.Clean(artifactsDir)+string(os.PathSeparator)) {
 		http.NotFound(w, r)
@@ -1623,6 +1840,11 @@ func newMux() *http.ServeMux {
 				"artifacts":  artifactsDir,
 				"public_url": publicURL,
 				"pipeline":   "cv.json -> cv.typ (typst --pdf-standard ua-1) -> typeset budget -> ATS read-back",
+				"gc": map[string]any{
+					"ttl":        artifactTTL.String(),
+					"max_bytes":  artifactMaxBytes,
+					"interval":   gcInterval.String(),
+				},
 			}, 200)
 			return
 		}
@@ -1668,13 +1890,14 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	// GC tmpfs artifacts: age-based eviction + size cap (server-side hygiene).
+	// GC tmpfs artifacts: once at start (tmpfs may hold files from a previous
+	// run — it survives a restart) and then on a timer (artifactTTL / 96-ish).
 	go func() {
-		gcArtifacts(24*time.Hour, 256<<20)
-		t := time.NewTicker(5 * time.Minute)
+		gcArtifacts(artifactTTL, artifactMaxBytes)
+		t := time.NewTicker(gcInterval)
 		defer t.Stop()
 		for range t.C {
-			gcArtifacts(24*time.Hour, 256<<20)
+			gcArtifacts(artifactTTL, artifactMaxBytes)
 		}
 	}()
 	http.ListenAndServe(":"+port, newMux())
