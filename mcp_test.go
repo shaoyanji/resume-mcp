@@ -315,3 +315,27 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+// cv.typ draws only the first six projects; the ATS read-back must not demand
+// names the template never renders. A JSON Resume with 10 projects failed the
+// audit on the 7th name ("kelly-svg") and lost its PDF link.
+func TestRecordStringsMirrorsProjectCap(t *testing.T) {
+	var d cvDoc
+	for i := 0; i < 10; i++ {
+		d.Projects = append(d.Projects, cvProject{Name: "proj" + string(rune('a'+i))})
+	}
+	got := map[string]bool{}
+	for _, s := range recordStrings(d) {
+		got[s] = true
+	}
+	for i := 0; i < 6; i++ {
+		if !got["proj"+string(rune('a'+i))] {
+			t.Errorf("recordStrings missing rendered project %d", i)
+		}
+	}
+	for i := 6; i < 10; i++ {
+		if got["proj"+string(rune('a'+i))] {
+			t.Errorf("recordStrings demands unrendered project %d (template slices to 6)", i)
+		}
+	}
+}

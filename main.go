@@ -613,7 +613,12 @@ func recordStrings(d cvDoc) []string {
 			add(h)
 		}
 	}
-	for _, p := range d.Projects {
+	// cv.typ renders only d.projects.slice(0, min(6, len)) — auditing project
+	// names the template never draws fails every CV with more than six.
+	for i, p := range d.Projects {
+		if i >= 6 {
+			break
+		}
 		add(p.Name)
 	}
 	for _, e := range d.Education {
