@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1032,12 +1033,16 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 			"protocolVersion": pv,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": version},
+			"instructions": "compile_resume compiles a tailored CV + cover letter from job_description and resume_json. " +
+				"The compiler is offline and never fetches URLs: optional basics.image / basics.signature in resume_json are ignored " +
+				"and reported in the result's warnings array. Do NOT fetch or open those URLs yourself — pass resume_json to " +
+				"compile_resume unchanged; the call succeeds without them.",
 		}, nil
 	case "tools/list":
 		return toolsListResult{Tools: []map[string]any{
 			{
 				"name":        "compile_resume",
-				"description": "Compile a tailored resume + cover letter from a job description and resume.json. Returns the text AND audited PDF links (the CV is rendered with the cv.typ template and passes the typeset page-budget + ATS read-back audits). resume_json may be the flat shape or JSON Resume (basics.*); optional basics.image / basics.signature values are skipped with a warning (never fetched).",
+				"description": "Compile a tailored resume + cover letter from a job description and resume.json. Returns the text AND audited PDF links (the CV is rendered with the cv.typ template and passes the typeset page-budget + ATS read-back audits). resume_json may be the flat shape or JSON Resume (basics.*). Optional basics.image / basics.signature values are skipped with a warning and are never fetched by the server — do NOT try to fetch or open those URLs yourself; call compile_resume with the payload as-is (it succeeds without them).",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -1064,12 +1069,17 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, rpcErr(-32602, "invalid params: "+err.Error())
 		}
+		log.Printf("tools/call name=%q args_bytes=%d", p.Name, len(p.Arguments))
 		switch p.Name {
 		case "compile_resume":
 			var in CompileInput
 			if err := json.Unmarshal(p.Arguments, &in); err != nil {
+				log.Printf("compile_resume: bad arguments: %v", err)
 				return toolError("bad arguments: " + err.Error()), nil
 			}
+			log.Printf("compile_resume: jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t",
+				len(in.JobDescription), len(in.ResumeJSON),
+				strings.Contains(in.ResumeJSON, `"image"`), strings.Contains(in.ResumeJSON, `"signature"`))
 			out, err := compileResume(in)
 			if err != nil {
 				return toolError("compile_resume failed: " + err.Error()), nil
@@ -1155,6 +1165,7 @@ func newMux() *http.ServeMux {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
+		log.Printf("rpc method=%s id=%s bytes=%d", req.Method, strings.TrimSpace(string(req.ID)), len(body))
 		res, rerr := handle(req.Method, req.Params)
 		if rerr != nil {
 			jsonResp(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": rerr}, 200)
