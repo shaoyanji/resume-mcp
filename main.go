@@ -28,27 +28,6 @@ import (
 //go:embed cv.typ
 var cvTemplate string
 
-// The default resume is the operator's canonical JSON Resume document on this
-// host (~/.config/appflow/resume.json: email, phone, location, image,
-// signature, work, skills, projects...). It is NOT committed to this public
-// repo — the deploy copies it to defaultResumePath. compile_resume falls back
-// to it when resume_json is omitted, and get_resume returns it, so a caller
-// such as Gemini's MCP connector only has to send a job_description.
-var defaultResumePath = envOr("RESUME_PATH", "/home/devji/resume-mcp/resume.json")
-
-// loadDefaultResume reads the canonical resume.json from disk.
-func loadDefaultResume() (string, error) {
-	b, err := os.ReadFile(defaultResumePath)
-	if err != nil {
-		return "", fmt.Errorf("no default resume at %s (%v); pass resume_json, or install the resume on the server", defaultResumePath, err)
-	}
-	s := strings.TrimSpace(string(b))
-	if s == "" {
-		return "", fmt.Errorf("default resume at %s is empty", defaultResumePath)
-	}
-	return s, nil
-}
-
 type Work struct {
 	Title   string   `json:"title"`
 	Company string   `json:"company"`
@@ -105,15 +84,17 @@ type Resume struct {
 }
 
 type CompileInput struct {
-	JobDescription string `json:"job_description"`
-	ResumeJSON     string `json:"resume_json"`
-
-	// resumeJSONSet distinguishes "resume_json was not sent" (omitted / null →
-	// documented fallback to the default resume) from "resume_json was sent but
-	// empty" (a caller error — never silently replaced by the default).
-	resumeJSONSet bool
-	// usedDefault records that the handler substituted the default resume.
-	usedDefault bool
+	// The only required input: the GitHub handle whose resume.json Gist the
+	// server resolves (github.com/<handle> gists). No resume payload, no URLs.
+	GitHubHandle   string `json:"github_handle"`
+	JobDescription string `json:"job_description"` // optional: tailor when given
+	GistID         string `json:"gist_id,omitempty"` // optional: pick a specific gist
+	Filename       string `json:"filename,omitempty"` // optional: default resume.json
+	Refresh        bool   `json:"refresh,omitempty"` // bypass the gist cache
+	// Deprecated test override: an inline resume payload. Never required and
+	// never needed for Gemini — the handler only uses it when non-empty.
+	ResumeJSON    string `json:"resume_json,omitempty"`
+	resumeJSONSet bool   // resume_json present and non-null
 }
 
 // UnmarshalJSON accepts resume_json as a JSON string (the documented form) or
@@ -121,13 +102,21 @@ type CompileInput struct {
 // hand a structured argument where a JSON-encoded string was declared.
 func (c *CompileInput) UnmarshalJSON(b []byte) error {
 	var raw struct {
+		GitHubHandle   string          `json:"github_handle"`
 		JobDescription string          `json:"job_description"`
+		GistID         string          `json:"gist_id"`
+		Filename       string          `json:"filename"`
+		Refresh        bool            `json:"refresh"`
 		ResumeJSON     json.RawMessage `json:"resume_json"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
+	c.GitHubHandle = raw.GitHubHandle
 	c.JobDescription = raw.JobDescription
+	c.GistID = raw.GistID
+	c.Filename = raw.Filename
+	c.Refresh = raw.Refresh
 	rj := strings.TrimSpace(string(raw.ResumeJSON))
 	switch {
 	case rj == "" || rj == "null":
@@ -152,14 +141,20 @@ type CompileOutput struct {
 	CoverLetterPDF string   `json:"cover_letter_pdf"`
 	PDFError       string   `json:"pdf_error,omitempty"`
 	Warnings       []string `json:"warnings,omitempty"`
-	// Provenance of the document that was actually compiled: the sha256 of the
-	// effective resume_json and whether it was the server's default resume
-	// (only when the caller omitted resume_json). A caller can see at a glance
-	// that its payload — not the default — produced the artifacts.
-	UsedDefaultResume bool   `json:"used_default_resume"`
-	SourceSHA256      string `json:"source_sha256,omitempty"`
-	SourceBytes       int    `json:"source_bytes,omitempty"`
-	ParseError        string `json:"parse_error,omitempty"`
+	// Provenance of the document that was actually compiled.
+	Status          string `json:"status,omitempty"`   // "ok" | "error"
+	UsedDefaultResume bool `json:"used_default_resume"` // always false (no default resume exists)
+	SourceType      string `json:"source_type,omitempty"` // "gist" | "inline"
+	SourceGistID    string `json:"source_gist_id,omitempty"`
+	GitHubHandle    string `json:"github_handle,omitempty"`
+	SourceSHA256    string `json:"source_sha256,omitempty"` // sha256 of the compiled resume_json
+	SourceBytes     int    `json:"source_bytes,omitempty"`
+	FetchedAt       string `json:"fetched_at,omitempty"` // RFC3339, when the gist was fetched
+	ParseError      string `json:"parse_error,omitempty"`
+	// Structured error fields: set when a gist lookup or the resume parse fails
+	// (never a silent substitution of some other resume).
+	Error           string `json:"error,omitempty"`
+	GistLookupStage string `json:"gist_lookup_stage,omitempty"`
 }
 
 // version is stamped by the release build (-X main.version=vX.Y.Z).
@@ -701,6 +696,9 @@ func jobTarget(jd string, r *Resume) string {
 		return r.Target
 	}
 	kws := keywords(jd)
+	if len(kws) == 0 {
+		return ""
+	}
 	// Drop generic action verbs so the target reads as skills/roles, not
 	// "operate, actions, build, cd, ci, code".
 	verb := map[string]bool{
@@ -930,17 +928,17 @@ var templateHash = func() string {
 
 func contentKey(in CompileInput) string {
 	h := sha256.New()
-	// Salt with the build version and the template hash: an artifact is the
-	// product of the compiler and the template, so a new release must not
-	// serve a PDF rendered by an older one, and distinct resume_json inputs can
-	// never collide with a default-resume artifact.
+	// The artifact key is a function of (compiler version, template,
+	// job_description hash, resume content hash): distinct resume content can
+	// never collide with another resume's artifacts, and a new release (or
+	// template edit) never serves a stale PDF rendered by an older one.
 	h.Write([]byte(version))
 	h.Write([]byte{0})
 	h.Write([]byte(templateHash))
 	h.Write([]byte{0})
-	h.Write([]byte(in.JobDescription))
+	h.Write([]byte(sha256Hex(in.JobDescription)))
 	h.Write([]byte{0})
-	h.Write([]byte(in.ResumeJSON))
+	h.Write([]byte(sha256Hex(in.ResumeJSON)))
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
@@ -1192,7 +1190,7 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	out := &CompileOutput{
 		Resume:            sb.String(),
 		CoverLetter:       cl,
-		UsedDefaultResume: in.usedDefault,
+		UsedDefaultResume: false,
 		SourceSHA256:      sha256Hex(in.ResumeJSON),
 		SourceBytes:       len(in.ResumeJSON),
 	}
@@ -1272,6 +1270,12 @@ func toolError(text string) map[string]any {
 // handle dispatches one JSON-RPC method. It returns (result, nil) on success or
 // (nil, rpcError) for protocol-level errors. Tool failures are results with
 // isError set, never protocol errors.
+// structuredJSON renders a CompileOutput as the tool result text.
+func structuredJSON(o *CompileOutput) string {
+	b, _ := json.Marshal(o)
+	return string(b)
+}
+
 func handle(method string, params json.RawMessage) (any, map[string]any) {
 	switch method {
 	case "initialize":
@@ -1288,31 +1292,48 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 			"protocolVersion": pv,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": version},
-			"instructions": "compile_resume compiles a tailored CV + cover letter from job_description and resume_json. " +
-				"The compiler is offline and never fetches URLs: optional basics.image / basics.signature in resume_json are ignored " +
-				"and reported in the result's warnings array. Do NOT fetch or open those URLs yourself — pass resume_json to " +
-				"compile_resume unchanged; the call succeeds without them.",
+			"instructions": "compile_resume needs only github_handle: the server resolves that GitHub user's resume.json " +
+				"from their Gist (JSON Resume v1.0.0) and compiles it into an audited CV + cover-letter PDF. Optional: " +
+				"job_description (tailor when given), gist_id, filename (default resume.json), refresh (bypass the gist cache). " +
+				"The compiler is offline and never fetches URLs: basics.image / basics.signature are skipped with a warning — " +
+				"do NOT try to fetch or open those URLs yourself, and do not paste a resume payload.",
 		}, nil
 	case "tools/list":
 		return toolsListResult{Tools: []map[string]any{
 			{
-				"name":        "compile_resume",
-				"description": "Compile a tailored resume + cover letter from a job posting and a resume.json (JSON Resume v1.0.0 schema, jsonresume.org). Returns the text AND audited PDF links (the CV is rendered with the cv.typ template and passes the typeset page-budget + ATS read-back audits). resume_json is OPTIONAL: omit it and the server compiles its default resume (the same document get_resume returns) — so the only required argument is job_description. Optional basics.image / basics.signature values are skipped with a warning and are never fetched by the server — do NOT try to fetch or open those URLs yourself.",
+				"name": "compile_resume",
+				"description": "Compile a resume + cover letter for a GitHub user. Required: github_handle — the server resolves " +
+					"that user's resume.json from their GitHub Gist (JSON Resume v1.0.0) and compiles it into an audited CV + " +
+					"cover-letter PDF (cv.typ template, typeset page-budget + ATS read-back audits). Optional: job_description " +
+					"(tailor when given; omit for a general compile), gist_id (pick a specific gist), filename (default " +
+					"resume.json), refresh (bypass the gist cache). The compiler is offline: basics.image / basics.signature " +
+					"are skipped with a warning and never fetched — do NOT fetch those URLs yourself. resume_json is a " +
+					"deprecated inline override for tests only; prefer github_handle.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"job_description": map[string]any{"type": "string", "description": "The job posting text."},
-						"resume_json":     map[string]any{"type": "string", "description": "Optional. A JSON Resume v1.0.0 document (jsonresume.org schema) as a JSON string. Omit to compile the default resume (see get_resume)."},
+						"github_handle":   map[string]any{"type": "string", "description": "GitHub handle whose resume.json Gist to compile (e.g. \"shaoyanji\")."},
+						"job_description": map[string]any{"type": "string", "description": "Optional. The job posting text; when given the CV is tailored to it."},
+						"gist_id":         map[string]any{"type": "string", "description": "Optional. A specific Gist id to use instead of listing the handle's gists."},
+						"filename":        map[string]any{"type": "string", "description": "Optional. Gist file name to read; default \"resume.json\"."},
+						"refresh":         map[string]any{"type": "boolean", "description": "Optional. Bypass the gist cache and re-fetch from GitHub."},
+						"resume_json":     map[string]any{"type": "string", "description": "Deprecated test override: an inline JSON Resume document. Use github_handle instead."},
 					},
-					"required": []string{"job_description"},
+					"required": []string{"github_handle"},
 				},
 			},
 			{
 				"name":        "get_resume",
-				"description": "Return the server's default resume as a JSON Resume v1.0.0 document (JSON text). Pass it back as resume_json to tailor it, or just omit resume_json in compile_resume to use this same document.",
+				"description": "Return the resume.json resolved from a GitHub user's Gist (JSON Resume v1.0.0, JSON text) — same resolution as compile_resume.",
 				"inputSchema": map[string]any{
-					"type":       "object",
-					"properties": map[string]any{},
+					"type": "object",
+					"properties": map[string]any{
+						"github_handle": map[string]any{"type": "string", "description": "GitHub handle whose resume.json Gist to return."},
+						"gist_id":       map[string]any{"type": "string", "description": "Optional. A specific Gist id."},
+						"filename":      map[string]any{"type": "string", "description": "Optional. Gist file name; default resume.json."},
+						"refresh":       map[string]any{"type": "boolean", "description": "Optional. Bypass the gist cache."},
+					},
+					"required": []string{"github_handle"},
 				},
 			},
 			{
@@ -1335,50 +1356,81 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 		log.Printf("tools/call name=%q args_bytes=%d", p.Name, len(p.Arguments))
 		switch p.Name {
 		case "get_resume":
-			d, derr := loadDefaultResume()
-			if derr != nil {
-				return toolError(derr.Error()), nil
+			var gi struct {
+				GitHubHandle string `json:"github_handle"`
+				GistID       string `json:"gist_id"`
+				Filename     string `json:"filename"`
+				Refresh      bool   `json:"refresh"`
 			}
-			return toolResult(d), nil
+			_ = json.Unmarshal(p.Arguments, &gi)
+			src, gerr := resolveResumeFromGist(gi.GitHubHandle, gi.GistID, gi.Filename, gi.Refresh)
+			if gerr != nil {
+				return toolError(structuredJSON(&CompileOutput{Status: "error", Error: gerr.Msg, GitHubHandle: gi.GitHubHandle, GistLookupStage: gerr.Stage})), nil
+			}
+			return toolResult(src.Content), nil
 		case "compile_resume":
 			var in CompileInput
 			if err := json.Unmarshal(p.Arguments, &in); err != nil {
 				log.Printf("compile_resume: bad arguments: %v", err)
 				return toolError("bad arguments: " + err.Error()), nil
 			}
-			// Omitted resume_json (key absent or null) → documented fallback to
-			// the default resume. A resume_json that was SENT but is empty is a
-			// caller error: never silently substitute the default for it.
-			if !in.resumeJSONSet {
-				d, derr := loadDefaultResume()
-				if derr != nil {
-					return toolError(derr.Error()), nil
-				}
-				in.ResumeJSON = d
-				in.usedDefault = true
-			} else if strings.TrimSpace(in.ResumeJSON) == "" {
-				return toolError("resume_json was provided but is empty: pass a JSON Resume v1.0.0 document, or omit resume_json to use the default resume"), nil
+			var src *gistSource
+			if in.resumeJSONSet && strings.TrimSpace(in.ResumeJSON) == "" {
+				return toolError(structuredJSON(&CompileOutput{Status: "error", Error: "resume_json was provided but is empty; omit it and pass github_handle", GitHubHandle: in.GitHubHandle, GistLookupStage: "input"})), nil
 			}
-			log.Printf("compile_resume: jd_bytes=%d resume_json_bytes=%d resume_json_present=%t used_default_resume=%t sha256=%s has_image=%t has_signature=%t",
-				len(in.JobDescription), len(in.ResumeJSON), in.resumeJSONSet, in.usedDefault, sha256Hex(in.ResumeJSON)[:12],
+			// The GitHub Gist is the resume's home: resolve it from github_handle
+			// (or gist_id). resume_json is a deprecated inline override only.
+			if !in.resumeJSONSet {
+				s, gerr := resolveResumeFromGist(in.GitHubHandle, in.GistID, in.Filename, in.Refresh)
+				if gerr != nil {
+					log.Printf("compile_resume: gist lookup failed stage=%s handle=%q gist_id=%q: %s", gerr.Stage, in.GitHubHandle, in.GistID, gerr.Msg)
+					return toolError(structuredJSON(&CompileOutput{Status: "error", Error: gerr.Msg, GitHubHandle: in.GitHubHandle, GistLookupStage: gerr.Stage})), nil
+				}
+				src = s
+				in.ResumeJSON = s.Content
+			}
+			if src != nil {
+				log.Printf("compile_resume: source=gist handle=%q gist_id=%s file=%s sha256=%s fetched_at=%s bytes=%d",
+					src.Handle, src.GistID, src.Filename, src.SHA256[:12], src.FetchedAt.UTC().Format(time.RFC3339), len(src.Content))
+			} else {
+				log.Printf("compile_resume: source=inline resume_json_bytes=%d sha256=%s", len(in.ResumeJSON), sha256Hex(in.ResumeJSON)[:12])
+			}
+			log.Printf("compile_resume: jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t",
+				len(in.JobDescription), len(in.ResumeJSON),
 				strings.Contains(in.ResumeJSON, `"image"`), strings.Contains(in.ResumeJSON, `"signature"`))
 			out, err := compileResume(in)
 			if err != nil {
-				// Structured failure: parse_error + source sha of the payload the
-				// caller sent — never a default-resume PDF as if it matched.
+				// Structured failure: parse_error + source sha of the payload —
+				// never a silently substituted resume as if it matched.
 				eo := &CompileOutput{
-					ParseError:        err.Error(),
-					SourceSHA256:      sha256Hex(in.ResumeJSON),
-					SourceBytes:       len(in.ResumeJSON),
-					UsedDefaultResume: in.usedDefault,
-					Warnings:          []string{"resume_json was not compiled; no PDF was produced"},
+					Status:       "error",
+					Error:        err.Error(),
+					ParseError:   err.Error(),
+					SourceSHA256: sha256Hex(in.ResumeJSON),
+					SourceBytes:  len(in.ResumeJSON),
+					GitHubHandle: in.GitHubHandle,
+					Warnings:     []string{"resume_json was not compiled; no PDF was produced"},
 				}
-				payload, _ := json.Marshal(eo)
-				return toolError(string(payload)), nil
+				if src != nil {
+					eo.SourceType = "gist"
+					eo.SourceGistID = src.GistID
+					eo.FetchedAt = src.FetchedAt.UTC().Format(time.RFC3339)
+				} else {
+					eo.SourceType = "inline"
+				}
+				return toolError(structuredJSON(eo)), nil
 			}
-			payload, _ := json.Marshal(out)
-			return toolResult(string(payload)), nil
-		case "hello":
+			out.Status = "ok"
+			out.GitHubHandle = in.GitHubHandle
+			if src != nil {
+				out.SourceType = "gist"
+				out.SourceGistID = src.GistID
+				out.FetchedAt = src.FetchedAt.UTC().Format(time.RFC3339)
+			} else {
+				out.SourceType = "inline"
+			}
+			return toolResult(structuredJSON(out)), nil
+	case "hello":
 			var p2 struct {
 				Name string `json:"name"`
 			}

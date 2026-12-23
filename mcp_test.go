@@ -1,26 +1,156 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
-// withDefaultResume points the default-resume path at a temp file for a test.
-func withDefaultResume(t *testing.T, content string) func() {
-	t.Helper()
-	old := defaultResumePath
-	p := filepath.Join(t.TempDir(), "resume.json")
-	if err := os.WriteFile(p, []byte(content), 0600); err != nil {
-		t.Fatal(err)
+// fakeGitHub is an httptest GitHub API: /users/<handle>/gists and /gists/<id>,
+// with per-gist ETags and If-None-Match → 304.
+type fakeGitHub struct {
+	mu     sync.Mutex
+	handle string
+	gists  map[string]map[string]string // id -> filename -> content
+	order  []string
+	hits   int
+	cond   int // conditional (304) hits
+}
+
+func newFakeGitHub(handle string, gists map[string]map[string]string) *fakeGitHub {
+	order := make([]string, 0, len(gists))
+	for id := range gists {
+		order = append(order, id)
 	}
-	defaultResumePath = p
-	return func() { defaultResumePath = old }
+	return &fakeGitHub{handle: handle, gists: gists, order: order}
+}
+
+func (f *fakeGitHub) set(id, filename, content string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.gists[id]; !ok {
+		f.order = append(f.order, id)
+	}
+	if f.gists[id] == nil {
+		f.gists[id] = map[string]string{}
+	}
+	f.gists[id][filename] = content
+}
+
+func (f *fakeGitHub) etag(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	h := sha256.New()
+	for name, content := range f.gists[id] {
+		h.Write([]byte(name))
+		h.Write([]byte{0})
+		h.Write([]byte(content))
+		h.Write([]byte{0})
+	}
+	return fmt.Sprintf("W/\"%s\"", hex.EncodeToString(h.Sum(nil))[:16])
+}
+
+func (f *fakeGitHub) doc(id string) map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	files := map[string]any{}
+	for name, content := range f.gists[id] {
+		files[name] = map[string]any{"filename": name, "content": content, "truncated": false}
+	}
+	return map[string]any{"id": id, "files": files, "updated_at": "2026-12-01T00:00:00Z"}
+}
+
+func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.hits++
+	f.mu.Unlock()
+	var id string
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/users/"):
+		rest := strings.TrimPrefix(r.URL.Path, "/users/")
+		handle := strings.SplitN(rest, "/", 2)[0]
+		if handle != f.handle {
+			http.NotFound(w, r)
+			return
+		}
+		f.mu.Lock()
+		h := sha256.New()
+		list := []any{}
+		for _, gid := range f.order {
+			for name, content := range f.gists[gid] {
+				h.Write([]byte(gid)); h.Write([]byte(name)); h.Write([]byte(content))
+			}
+			list = append(list, f.docLocked(gid))
+		}
+		f.mu.Unlock()
+		etag := fmt.Sprintf("W/\"%s\"", hex.EncodeToString(h.Sum(nil))[:16])
+		w.Header().Set("ETag", etag)
+		if r.Header.Get("If-None-Match") == etag {
+			f.mu.Lock()
+			f.cond++
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(list)
+		return
+	case strings.HasPrefix(r.URL.Path, "/gists/"):
+		id = strings.TrimPrefix(r.URL.Path, "/gists/")
+		f.mu.Lock()
+		_, ok := f.gists[id]
+		f.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	etag := f.etag(id)
+	w.Header().Set("ETag", etag)
+	if r.Header.Get("If-None-Match") == etag {
+		f.mu.Lock()
+		f.cond++
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(f.doc(id))
+}
+
+// docLocked is doc() assuming f.mu is already held.
+func (f *fakeGitHub) docLocked(id string) map[string]any {
+	files := map[string]any{}
+	for name, content := range f.gists[id] {
+		files[name] = map[string]any{"filename": name, "content": content, "truncated": false}
+	}
+	return map[string]any{"id": id, "files": files, "updated_at": "2026-12-01T00:00:00Z"}
+}
+
+// withFakeGitHub points githubAPIBase at a fake GitHub API and resets the
+// gist cache; the returned func restores everything.
+func withFakeGitHub(t *testing.T, handle string, gists map[string]map[string]string) (*fakeGitHub, func()) {
+	t.Helper()
+	f := newFakeGitHub(handle, gists)
+	srv := httptest.NewServer(f)
+	oldBase, oldTTL := githubAPIBase, gistTTL
+	githubAPIBase = srv.URL
+	resetGistCacheForTest()
+	t.Cleanup(func() {
+		githubAPIBase, gistTTL = oldBase, oldTTL
+		srv.Close()
+		resetGistCacheForTest()
+	})
+	return f, func() { githubAPIBase, gistTTL = oldBase, oldTTL; srv.Close(); resetGistCacheForTest() }
 }
 
 // jsonResumeSample is the JSON Resume (jsonresume.org) shape: basics.*, work[]
@@ -430,10 +560,10 @@ func TestEmptySectionsWarn(t *testing.T) {
 
 // A caller (e.g. Gemini's MCP connector) should be able to compile with only a
 // job_description: resume_json is optional and falls back to the default resume.
-func TestCompileWithDefaultResume(t *testing.T) {
+func TestCompileResumeByGitHubHandle(t *testing.T) {
 	defer withTempArtifacts(t)()
-	defer withDefaultResume(t, jsonResumeSample)()
-	res, rerr := handle("tools/call", json.RawMessage(`{"name":"compile_resume","arguments":{"job_description":"Senior Go engineer. Kubernetes, gRPC, PostgreSQL, Terraform."}}`))
+	withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"resume.json": jsonResumeSample}})
+	res, rerr := handle("tools/call", json.RawMessage(`{"name":"compile_resume","arguments":{"github_handle":"octocat","job_description":"Senior Go engineer. Kubernetes, gRPC, PostgreSQL, Terraform."}}`))
 	if rerr != nil {
 		t.Fatalf("rpc error: %v", rerr)
 	}
@@ -445,22 +575,30 @@ func TestCompileWithDefaultResume(t *testing.T) {
 	if err := json.Unmarshal([]byte(m["content"].([]map[string]string)[0]["text"]), &out); err != nil {
 		t.Fatalf("tool text: %v", err)
 	}
-	if !strings.Contains(out.Resume, "Matt Ji") {
-		t.Errorf("default resume did not compile: %.200s", out.Resume)
+	if !strings.Contains(out.Resume, "Matt Ji") || !strings.Contains(out.Resume, "Acme") {
+		t.Errorf("gist resume not compiled: %.200s", out.Resume)
 	}
-	if !strings.Contains(out.Resume, "Acme") {
-		t.Errorf("default resume lost its Experience entries")
+	if out.SourceType != "gist" || out.SourceGistID != "g1" {
+		t.Errorf("source = type:%q gist:%q, want gist/g1", out.SourceType, out.SourceGistID)
+	}
+	if out.SourceSHA256 != sha256Hex(jsonResumeSample) {
+		t.Errorf("source_sha256 = %q, want sha of the gist content", out.SourceSHA256)
+	}
+	if out.FetchedAt == "" {
+		t.Errorf("fetched_at empty")
+	}
+	if out.UsedDefaultResume {
+		t.Errorf("used_default_resume should be false")
 	}
 	if out.PDFError != "" && !strings.Contains(out.PDFError, "typst not installed") {
 		t.Errorf("pdf_error: %s", out.PDFError)
 	}
 }
 
-// get_resume returns the default resume (JSON Resume v1.0.0) and tools/list
-// advertises it plus the optional resume_json.
+
 func TestGetResumeToolAndSchema(t *testing.T) {
-	defer withDefaultResume(t, jsonResumeSample)()
-	res, rerr := handle("tools/call", json.RawMessage(`{"name":"get_resume","arguments":{}}`))
+	withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"resume.json": jsonResumeSample}})
+	res, rerr := handle("tools/call", json.RawMessage(`{"name":"get_resume","arguments":{"github_handle":"octocat"}}`))
 	if rerr != nil {
 		t.Fatalf("get_resume rpc error: %v", rerr)
 	}
@@ -470,7 +608,7 @@ func TestGetResumeToolAndSchema(t *testing.T) {
 		t.Fatalf("get_resume is not JSON: %v", err)
 	}
 	if _, ok := doc["basics"]; !ok {
-		t.Errorf("default resume missing basics")
+		t.Errorf("get_resume document missing basics")
 	}
 	list, _ := handle("tools/list", nil)
 	tools := list.(toolsListResult).Tools
@@ -484,14 +622,20 @@ func TestGetResumeToolAndSchema(t *testing.T) {
 	for _, tool := range tools {
 		if tool["name"] == "compile_resume" {
 			schema := tool["inputSchema"].(map[string]any)
-			if req := schema["required"].([]string); len(req) != 1 || req[0] != "job_description" {
-				t.Errorf("compile_resume required = %v, want [job_description]", req)
+			if req := schema["required"].([]string); len(req) != 1 || req[0] != "github_handle" {
+				t.Errorf("compile_resume required = %v, want [github_handle]", req)
+			}
+			props := schema["properties"].(map[string]any)
+			for _, k := range []string{"github_handle", "job_description", "gist_id", "filename"} {
+				if _, ok := props[k]; !ok {
+					t.Errorf("compile_resume schema missing %q", k)
+				}
 			}
 		}
 	}
 }
 
-// resume_json as an inline JSON object (not a string) must also be accepted.
+
 func TestResumeJSONAsObject(t *testing.T) {
 	defer withTempArtifacts(t)()
 	args := `{"name":"compile_resume","arguments":{"job_description":"Go engineer","resume_json":{"basics":{"name":"Ada Lovelace","label":"Engineer","summary":"s"},"work":[{"name":"Analytical Engine","position":"Programmer","startDate":"1842","endDate":"1843","highlights":["Wrote the first algorithm"]}],"skills":[{"name":"Math","keywords":["Algorithms"]}]}}}`
@@ -547,22 +691,31 @@ func TestStreamableHTTPGetIs405(t *testing.T) {
 
 // With no default resume installed, compile_resume without resume_json returns
 // a clear tool error rather than an empty CV.
-func TestMissingDefaultResumeIsToolError(t *testing.T) {
-	old := defaultResumePath
-	defaultResumePath = filepath.Join(t.TempDir(), "does-not-exist.json")
-	defer func() { defaultResumePath = old }()
+func TestMissingGitHubHandleIsStructuredError(t *testing.T) {
+	defer withTempArtifacts(t)()
 	res, rerr := handle("tools/call", json.RawMessage(`{"name":"compile_resume","arguments":{"job_description":"Go engineer"}}`))
 	if rerr != nil {
 		t.Fatalf("rpc error: %v", rerr)
 	}
 	m := res.(map[string]any)
 	if m["isError"] != true {
-		t.Errorf("want isError tool error when default resume is missing")
+		t.Fatalf("want isError tool error when github_handle is missing")
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(m["content"].([]map[string]string)[0]["text"]), &out); err != nil {
+		t.Fatalf("structured error expected: %v", err)
+	}
+	if out.Status != "error" || out.Error == "" || out.GistLookupStage != "input" {
+		t.Errorf("structured error = status:%q stage:%q err:%q", out.Status, out.GistLookupStage, out.Error)
+	}
+	if out.ResumePDF != "" {
+		t.Errorf("no PDF expected on an input error")
 	}
 }
 
+
 // altResume is deliberately different from jsonResumeSample: any substitution
-// of the default resume is unmistakable.
+// of some other resume is unmistakable.
 const altResume = `{"basics":{"name":"Grace Hopper","label":"Rear Admiral","summary":"Compiler pioneer"},
 "work":[{"name":"US Navy","position":"Rear Admiral","startDate":"1943-01","endDate":"1986-08","highlights":["Wrote the first compiler"]}],
 "skills":[{"name":"Compilers","keywords":["COBOL","FLOW-MATIC"]}]}`
@@ -588,7 +741,6 @@ func compileCall(t *testing.T, args map[string]any) (map[string]any, string, boo
 // used_default_resume: false).
 func TestSuppliedResumeStringIsNotReplacedByDefault(t *testing.T) {
 	defer withTempArtifacts(t)()
-	defer withDefaultResume(t, jsonResumeSample)()
 	m, text, isErr := compileCall(t, map[string]any{"job_description": "COBOL compilers", "resume_json": altResume})
 	if isErr {
 		t.Fatalf("isError: %s", text)
@@ -615,7 +767,6 @@ func TestSuppliedResumeStringIsNotReplacedByDefault(t *testing.T) {
 // Same for resume_json sent as a parsed JSON object.
 func TestSuppliedResumeObjectIsNotReplacedByDefault(t *testing.T) {
 	defer withTempArtifacts(t)()
-	defer withDefaultResume(t, jsonResumeSample)()
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(altResume), &obj); err != nil {
 		t.Fatal(err)
@@ -641,7 +792,6 @@ func TestSuppliedResumeObjectIsNotReplacedByDefault(t *testing.T) {
 // never a silent default-resume PDF.
 func TestMalformedResumeJSONIsStructuredError(t *testing.T) {
 	defer withTempArtifacts(t)()
-	defer withDefaultResume(t, jsonResumeSample)()
 	_, text, isErr := compileCall(t, map[string]any{"job_description": "x", "resume_json": "not json at all"})
 	if !isErr {
 		t.Fatalf("malformed resume_json must return isError; got: %.200s", text)
@@ -667,7 +817,6 @@ func TestMalformedResumeJSONIsStructuredError(t *testing.T) {
 // resume_json sent but empty is a caller error — NOT the default resume.
 func TestEmptyResumeJSONIsErrorNotDefault(t *testing.T) {
 	defer withTempArtifacts(t)()
-	defer withDefaultResume(t, jsonResumeSample)()
 	_, text, isErr := compileCall(t, map[string]any{"job_description": "x", "resume_json": ""})
 	if !isErr {
 		t.Fatalf("empty resume_json must be an error, got: %.200s", text)
@@ -679,10 +828,10 @@ func TestEmptyResumeJSONIsErrorNotDefault(t *testing.T) {
 
 // resume_json omitted → documented fallback: used_default_resume: true and the
 // source hash is the default resume's.
-func TestOmittedResumeJSONUsesDefaultWithProvenance(t *testing.T) {
+func TestOmittedResumeJSONResolvesFromGistWithProvenance(t *testing.T) {
 	defer withTempArtifacts(t)()
-	defer withDefaultResume(t, jsonResumeSample)()
-	_, text, isErr := compileCall(t, map[string]any{"job_description": "Kubernetes, Go"})
+	withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"resume.json": jsonResumeSample}})
+	_, text, isErr := compileCall(t, map[string]any{"github_handle": "octocat", "job_description": "Kubernetes, Go"})
 	if isErr {
 		t.Fatalf("isError: %s", text)
 	}
@@ -690,10 +839,155 @@ func TestOmittedResumeJSONUsesDefaultWithProvenance(t *testing.T) {
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatalf("tool text: %v", err)
 	}
-	if !out.UsedDefaultResume {
-		t.Errorf("used_default_resume = false for an omitted resume_json")
+	if out.UsedDefaultResume {
+		t.Errorf("used_default_resume = true; there is no default resume any more")
 	}
-	if out.SourceSHA256 != sha256Hex(jsonResumeSample) {
-		t.Errorf("source_sha256 = %q, want sha of the default resume", out.SourceSHA256)
+	if out.SourceType != "gist" || out.SourceGistID != "g1" || out.SourceSHA256 != sha256Hex(jsonResumeSample) || out.FetchedAt == "" {
+		t.Errorf("provenance = type:%q gist:%q sha:%q fetched:%q", out.SourceType, out.SourceGistID, out.SourceSHA256, out.FetchedAt)
+	}
+}
+
+// gist_id override: pick that specific gist rather than the newest resume.json.
+func TestCompileResumeByGistIDOverride(t *testing.T) {
+	defer withTempArtifacts(t)()
+	a := `{"basics":{"name":"Old Name","label":"Engineer","summary":"old"},"work":[{"name":"OldCo","position":"Dev","startDate":"2000","endDate":"2001","highlights":["old work"]}]}`
+	b := `{"basics":{"name":"New Name","label":"Engineer","summary":"new"},"work":[{"name":"NewCo","position":"Dev","startDate":"2020","endDate":"2021","highlights":["new work"]}]}`
+	withFakeGitHub(t, "octocat", map[string]map[string]string{
+		"g1": {"resume.json": a},
+		"g2": {"resume.json": b},
+	})
+	_, text, isErr := compileCall(t, map[string]any{"github_handle": "octocat", "gist_id": "g2", "job_description": "engineer"})
+	if isErr {
+		t.Fatalf("isError: %s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("tool text: %v", err)
+	}
+	if !strings.Contains(out.Resume, "New Name") || strings.Contains(out.Resume, "Old Name") {
+		t.Errorf("gist_id override not honoured: %.200s", out.Resume)
+	}
+	if out.SourceGistID != "g2" {
+		t.Errorf("source_gist_id = %q, want g2", out.SourceGistID)
+	}
+}
+
+// Cache + ETag: a repeated call within the TTL does not hit GitHub; refresh=true
+// bypasses the cache; after the TTL a conditional request (If-None-Match → 304)
+// revalidates, and a changed gist propagates.
+func TestGistCacheAndRefresh(t *testing.T) {
+	defer withTempArtifacts(t)()
+	old := `{"basics":{"name":"Old Name","summary":"s"},"work":[{"name":"Acme","position":"Dev","startDate":"2000","endDate":"2001","highlights":["old work"]}]}`
+	neu := `{"basics":{"name":"New Name","summary":"s"},"work":[{"name":"Acme","position":"Dev","startDate":"2000","endDate":"2001","highlights":["new work"]}]}`
+	f, _ := withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"resume.json": old}})
+	call := map[string]any{"github_handle": "octocat", "job_description": "engineer"}
+	_, t1, _ := compileCall(t, call)
+	if !strings.Contains(t1, "Old Name") {
+		t.Fatalf("first call: %.200s", t1)
+	}
+	h1 := f.hits
+	_, t2, _ := compileCall(t, call)
+	if f.hits != h1 {
+		t.Errorf("second call hit GitHub again (%d -> %d); cache not used", h1, f.hits)
+	}
+	if !strings.Contains(t2, "Old Name") {
+		t.Errorf("cached content changed unexpectedly")
+	}
+	// gist edited: within TTL the cache is still served…
+	f.set("g1", "resume.json", neu)
+	_, t3, _ := compileCall(t, call)
+	if !strings.Contains(t3, "Old Name") {
+		t.Errorf("within TTL the cached resume should still be served")
+	}
+	// …refresh=true bypasses the cache and gets the edit.
+	rc := map[string]any{"github_handle": "octocat", "job_description": "engineer", "refresh": true}
+	_, t4, _ := compileCall(t, rc)
+	if !strings.Contains(t4, "New Name") {
+		t.Errorf("refresh=true did not pick up the gist edit: %.200s", t4)
+	}
+	// TTL expiry → conditional request; the fake answers 304 when unchanged.
+	gistTTL = time.Millisecond
+	time.Sleep(5 * time.Millisecond)
+	f.set("g1", "resume.json", old)
+	_, t5, _ := compileCall(t, call)
+	if !strings.Contains(t5, "Old Name") {
+		t.Errorf("after TTL the change should be picked up")
+	}
+	h2 := f.hits
+	time.Sleep(5 * time.Millisecond)
+	_, t6, _ := compileCall(t, call)
+	if f.hits == h2 {
+		t.Errorf("after TTL a conditional revalidation request is expected")
+	}
+	if f.cond == 0 {
+		t.Errorf("expected a 304 conditional response from the fake API")
+	}
+	if !strings.Contains(t6, "Old Name") {
+		t.Errorf("revalidated content wrong")
+	}
+}
+
+// An unknown GitHub handle is an explicit structured error (stage=gist_not_found),
+// not a silently substituted resume.
+func TestInvalidGitHubHandleIsExplicitError(t *testing.T) {
+	defer withTempArtifacts(t)()
+	withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"resume.json": jsonResumeSample}})
+	_, text, isErr := compileCall(t, map[string]any{"github_handle": "no-such-user-xyz", "job_description": "x"})
+	if !isErr {
+		t.Fatalf("unknown handle must be an error, got: %.200s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("structured error expected: %v", err)
+	}
+	if out.Status != "error" || out.GistLookupStage != "gist_not_found" || out.GitHubHandle != "no-such-user-xyz" {
+		t.Errorf("structured error = %+v", out)
+	}
+	if out.ResumePDF != "" {
+		t.Errorf("no PDF expected on a lookup error")
+	}
+}
+
+// A handle whose gists exist but none holds resume.json → stage no_resume_gist.
+func TestHandleWithoutResumeGistIsExplicitError(t *testing.T) {
+	defer withTempArtifacts(t)()
+	withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"notes.md": "hello"}})
+	_, text, isErr := compileCall(t, map[string]any{"github_handle": "octocat", "job_description": "x"})
+	if !isErr {
+		t.Fatalf("no resume.json gist must be an error: %.200s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("structured error expected: %v", err)
+	}
+	if out.Status != "error" || out.GistLookupStage != "no_resume_gist" {
+		t.Errorf("structured error = %+v", out)
+	}
+}
+
+// A gist resume carrying basics.image / basics.signature compiles with
+// warnings (skipped, never fetched) — no failure.
+func TestGistResumeWithImageSignatureWarns(t *testing.T) {
+	defer withTempArtifacts(t)()
+	content := strings.Replace(jsonResumeSample, `"name": "Matt Ji",`,
+		`"name": "Matt Ji", "image": "https://res.cloudinary.com/x/y.svg", "signature": "https://res.cloudinary.com/x/s.png",`, 1)
+	withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"resume.json": content}})
+	_, text, isErr := compileCall(t, map[string]any{"github_handle": "octocat", "job_description": "engineer"})
+	if isErr {
+		t.Fatalf("isError: %s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("tool text: %v", err)
+	}
+	joined := strings.Join(out.Warnings, " | ")
+	if !strings.Contains(joined, "basics.image skipped") || !strings.Contains(joined, "basics.signature skipped") {
+		t.Errorf("warnings = %v, want skipped image+signature warnings", out.Warnings)
+	}
+	if out.PDFError != "" && !strings.Contains(out.PDFError, "typst not installed") {
+		t.Errorf("pdf_error: %s", out.PDFError)
+	}
+	if !strings.Contains(out.Resume, "Matt Ji") {
+		t.Errorf("resume not compiled from the gist")
 	}
 }
