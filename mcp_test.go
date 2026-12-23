@@ -413,3 +413,118 @@ func TestEmptySectionsWarn(t *testing.T) {
 		t.Errorf("warnings = %v, want a missing-skills warning", out.Warnings)
 	}
 }
+
+// A caller (e.g. Gemini's MCP connector) should be able to compile with only a
+// job_description: resume_json is optional and falls back to the default resume.
+func TestCompileWithDefaultResume(t *testing.T) {
+	defer withTempArtifacts(t)()
+	res, rerr := handle("tools/call", json.RawMessage(`{"name":"compile_resume","arguments":{"job_description":"Senior Go engineer. Kubernetes, PostgreSQL, NixOS."}}`))
+	if rerr != nil {
+		t.Fatalf("rpc error: %v", rerr)
+	}
+	m := res.(map[string]any)
+	if m["isError"] == true {
+		t.Fatalf("isError: %v", m["content"])
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(m["content"].([]map[string]string)[0]["text"]), &out); err != nil {
+		t.Fatalf("tool text: %v", err)
+	}
+	if !strings.Contains(out.Resume, "Matt Ji") {
+		t.Errorf("default resume did not compile: %.200s", out.Resume)
+	}
+	if !strings.Contains(out.Resume, "Bountystash") {
+		t.Errorf("default resume lost its Experience entries")
+	}
+	if out.PDFError != "" && !strings.Contains(out.PDFError, "typst not installed") {
+		t.Errorf("pdf_error: %s", out.PDFError)
+	}
+}
+
+// get_resume returns the default resume (JSON Resume v1.0.0) and tools/list
+// advertises it plus the optional resume_json.
+func TestGetResumeToolAndSchema(t *testing.T) {
+	res, rerr := handle("tools/call", json.RawMessage(`{"name":"get_resume","arguments":{}}`))
+	if rerr != nil {
+		t.Fatalf("get_resume rpc error: %v", rerr)
+	}
+	txt := res.(map[string]any)["content"].([]map[string]string)[0]["text"]
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(txt), &doc); err != nil {
+		t.Fatalf("get_resume is not JSON: %v", err)
+	}
+	if _, ok := doc["basics"]; !ok {
+		t.Errorf("default resume missing basics")
+	}
+	list, _ := handle("tools/list", nil)
+	tools := list.(toolsListResult).Tools
+	names := map[string]bool{}
+	for _, tool := range tools {
+		names[tool["name"].(string)] = true
+	}
+	if !names["get_resume"] || !names["compile_resume"] {
+		t.Errorf("tools = %v", names)
+	}
+	for _, tool := range tools {
+		if tool["name"] == "compile_resume" {
+			schema := tool["inputSchema"].(map[string]any)
+			if req := schema["required"].([]string); len(req) != 1 || req[0] != "job_description" {
+				t.Errorf("compile_resume required = %v, want [job_description]", req)
+			}
+		}
+	}
+}
+
+// resume_json as an inline JSON object (not a string) must also be accepted.
+func TestResumeJSONAsObject(t *testing.T) {
+	defer withTempArtifacts(t)()
+	args := `{"name":"compile_resume","arguments":{"job_description":"Go engineer","resume_json":{"basics":{"name":"Ada Lovelace","label":"Engineer","summary":"s"},"work":[{"name":"Analytical Engine","position":"Programmer","startDate":"1842","endDate":"1843","highlights":["Wrote the first algorithm"]}],"skills":[{"name":"Math","keywords":["Algorithms"]}]}}}`
+	res, rerr := handle("tools/call", json.RawMessage(args))
+	if rerr != nil {
+		t.Fatalf("rpc error: %v", rerr)
+	}
+	m := res.(map[string]any)
+	if m["isError"] == true {
+		t.Fatalf("isError: %v", m["content"])
+	}
+	out := m["content"].([]map[string]string)[0]["text"]
+	if !strings.Contains(out, "Ada Lovelace") || !strings.Contains(out, "Analytical Engine") {
+		t.Errorf("object resume_json not mapped: %.200s", out)
+	}
+}
+
+// Streamable HTTP: GET with Accept: text/event-stream is a request for an SSE
+// stream — answer 405 (not 200 JSON). DELETE (session termination) is 405 too.
+func TestStreamableHTTPGetIs405(t *testing.T) {
+	defer withTempArtifacts(t)()
+	srv := httptest.NewServer(newMux())
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET with Accept: text/event-stream = %d, want 405", resp.StatusCode)
+	}
+	req2, _ := http.NewRequest(http.MethodDelete, srv.URL+"/", nil)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("DELETE = %d, want 405", resp2.StatusCode)
+	}
+	// plain browser/curl GET still gets the info document
+	resp3, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	if resp3.StatusCode != 200 {
+		t.Errorf("plain GET / = %d, want 200 info JSON", resp3.StatusCode)
+	}
+}

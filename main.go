@@ -28,6 +28,14 @@ import (
 //go:embed cv.typ
 var cvTemplate string
 
+// The default resume: the operator's JSON Resume v1.0.0 document (same file as
+// lib/matt/resume.json). compile_resume falls back to it when resume_json is
+// omitted, and get_resume returns it; callers (e.g. Gemini's MCP connector)
+// then only need to send a job_description.
+//
+//go:embed resume.json
+var defaultResumeJSON string
+
 type Work struct {
 	Title   string   `json:"title"`
 	Company string   `json:"company"`
@@ -86,6 +94,30 @@ type Resume struct {
 type CompileInput struct {
 	JobDescription string `json:"job_description"`
 	ResumeJSON     string `json:"resume_json"`
+}
+
+// UnmarshalJSON accepts resume_json as a JSON string (the documented form) or
+// as an inline JSON object: some MCP clients (Gemini's connector among them)
+// hand a structured argument where a JSON-encoded string was declared.
+func (c *CompileInput) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		JobDescription string          `json:"job_description"`
+		ResumeJSON     json.RawMessage `json:"resume_json"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	c.JobDescription = raw.JobDescription
+	rj := strings.TrimSpace(string(raw.ResumeJSON))
+	switch {
+	case rj == "" || rj == "null":
+		c.ResumeJSON = ""
+	case len(rj) > 0 && rj[0] == '"':
+		return json.Unmarshal(raw.ResumeJSON, &c.ResumeJSON)
+	default:
+		c.ResumeJSON = rj
+	}
+	return nil
 }
 
 type CompileOutput struct {
@@ -1213,14 +1245,22 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 		return toolsListResult{Tools: []map[string]any{
 			{
 				"name":        "compile_resume",
-				"description": "Compile a tailored resume + cover letter from a job description and resume.json. Returns the text AND audited PDF links (the CV is rendered with the cv.typ template and passes the typeset page-budget + ATS read-back audits). resume_json may be the flat shape or JSON Resume (basics.*). Optional basics.image / basics.signature values are skipped with a warning and are never fetched by the server — do NOT try to fetch or open those URLs yourself; call compile_resume with the payload as-is (it succeeds without them).",
+				"description": "Compile a tailored resume + cover letter from a job posting and a resume.json (JSON Resume v1.0.0 schema, jsonresume.org). Returns the text AND audited PDF links (the CV is rendered with the cv.typ template and passes the typeset page-budget + ATS read-back audits). resume_json is OPTIONAL: omit it and the server compiles its default resume (the same document get_resume returns) — so the only required argument is job_description. Optional basics.image / basics.signature values are skipped with a warning and are never fetched by the server — do NOT try to fetch or open those URLs yourself.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"job_description": map[string]any{"type": "string", "description": "The job posting text."},
-						"resume_json":     map[string]any{"type": "string", "description": "resume.json as a JSON string (flat shape or JSON Resume)."},
+						"resume_json":     map[string]any{"type": "string", "description": "Optional. A JSON Resume v1.0.0 document (jsonresume.org schema) as a JSON string. Omit to compile the default resume (see get_resume)."},
 					},
-					"required": []string{"job_description", "resume_json"},
+					"required": []string{"job_description"},
+				},
+			},
+			{
+				"name":        "get_resume",
+				"description": "Return the server's default resume as a JSON Resume v1.0.0 document (JSON text). Pass it back as resume_json to tailor it, or just omit resume_json in compile_resume to use this same document.",
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{},
 				},
 			},
 			{
@@ -1242,11 +1282,17 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 		}
 		log.Printf("tools/call name=%q args_bytes=%d", p.Name, len(p.Arguments))
 		switch p.Name {
+		case "get_resume":
+			return toolResult(strings.TrimSpace(defaultResumeJSON)), nil
 		case "compile_resume":
 			var in CompileInput
 			if err := json.Unmarshal(p.Arguments, &in); err != nil {
 				log.Printf("compile_resume: bad arguments: %v", err)
 				return toolError("bad arguments: " + err.Error()), nil
+			}
+			if strings.TrimSpace(in.ResumeJSON) == "" {
+				in.ResumeJSON = strings.TrimSpace(defaultResumeJSON)
+				log.Printf("compile_resume: no resume_json given — using the default resume (%d bytes)", len(in.ResumeJSON))
 			}
 			log.Printf("compile_resume: jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t",
 				len(in.JobDescription), len(in.ResumeJSON),
@@ -1308,6 +1354,16 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("/artifacts/", serveArtifact)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
+			// MCP Streamable HTTP: GET here means "open the SSE stream"
+			// (Accept: text/event-stream). This server has no server-initiated
+			// stream, so the spec answer is 405 Method Not Allowed — answering
+			// 200 with a JSON body breaks strict clients (Gemini's custom MCP
+			// connector among them).
+			if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+				w.Header().Set("Allow", "POST")
+				http.Error(w, "method not allowed: this endpoint has no SSE stream; POST JSON-RPC to /", http.StatusMethodNotAllowed)
+				return
+			}
 			jsonResp(w, map[string]any{
 				"service":    "mcp-bountystash",
 				"status":     "ok",
@@ -1317,6 +1373,11 @@ func newMux() *http.ServeMux {
 				"public_url": publicURL,
 				"pipeline":   "cv.json -> cv.typ (typst --pdf-standard ua-1) -> typeset budget -> ATS read-back",
 			}, 200)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed: sessions are not used (stateless server)", http.StatusMethodNotAllowed)
 			return
 		}
 		if r.Method != http.MethodPost {
