@@ -1,0 +1,317 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// jsonResumeSample is the JSON Resume (jsonresume.org) shape: basics.*, work[]
+// with position/highlights, skills[] as objects. A live caller sent this shape
+// with basics.image + basics.signature set; the flat parser rejected it (skills
+// objects into []string) and the old error mapping turned the failure into
+// JSON-RPC "method not found".
+const jsonResumeSample = `{
+  "basics": {
+    "name": "Matt Ji",
+    "label": "Systems and Security Engineer",
+    "email": "matt@example.com",
+    "url": "https://www.bountystash.com",
+    "summary": "Engineer and risk analyst.",
+    "image": "https://res.cloudinary.com/de1eajx01/image/upload/v1765739348/lu7yx5irrcpfmisnhfzi.svg",
+    "signature": "https://res.cloudinary.com/de1eajx01/image/upload/v1765739484/qa7exxxy8xvzzkmjgyxn.png",
+    "profiles": [
+      {"network": "GitHub", "url": "https://github.com/shaoyanji", "username": "shaoyanji"},
+      {"network": "LinkedIn", "url": "https://linkedin.com/in/mattji", "username": "mattji"}
+    ]
+  },
+  "work": [
+    {"name": "Acme", "position": "Software Engineer", "startDate": "2021-01-01", "endDate": "2025-08-19",
+     "highlights": ["Built Go microservices on Kubernetes", "Designed gRPC APIs"]}
+  ],
+  "education": [
+    {"institution": "University of Freiburg", "studyType": "Master of Science", "area": "Renewable Energy Management",
+     "startDate": "2011-11-01", "endDate": "2014-02-01"}
+  ],
+  "skills": [
+    {"name": "Backend", "keywords": ["Go", "Kubernetes", "gRPC"]},
+    {"name": "Data", "keywords": ["PostgreSQL", "Terraform"]}
+  ],
+  "languages": [{"language": "English", "fluency": "Native speaker"}]
+}`
+
+// jsonResumeVariant returns the sample with the given keys removed from basics.
+func jsonResumeVariant(t *testing.T, drop ...string) string {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(jsonResumeSample), &m); err != nil {
+		t.Fatal(err)
+	}
+	b := m["basics"].(map[string]any)
+	for _, k := range drop {
+		delete(b, k)
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// withTempArtifacts points the package-level artifact settings at a temp dir
+// (and clears publicURL) for the duration of a test.
+func withTempArtifacts(t *testing.T) func() {
+	t.Helper()
+	oldDir, oldURL := artifactsDir, publicURL
+	artifactsDir, publicURL = t.TempDir(), ""
+	return func() { artifactsDir, publicURL = oldDir, oldURL }
+}
+
+// Valid JSON Resume payload (with the external image/signature URLs) compiles
+// end-to-end: text out, and an audited PDF link when typst is available.
+func TestCompileResumeJSONResumeShapeEndToEnd(t *testing.T) {
+	defer withTempArtifacts(t)()
+	out, err := compileResume(CompileInput{
+		JobDescription: "Senior Go engineer. Kubernetes, gRPC, PostgreSQL, Terraform.",
+		ResumeJSON:     jsonResumeSample,
+	})
+	if err != nil {
+		t.Fatalf("compileResume(JSON Resume): %v", err)
+	}
+	if !strings.Contains(out.Resume, "Matt Ji") {
+		t.Errorf("resume missing name: %q", out.Resume[:min(len(out.Resume), 200)])
+	}
+	for _, want := range []string{"Acme", "Kubernetes", "PostgreSQL", "Terraform"} {
+		if !strings.Contains(out.Resume, want) {
+			t.Errorf("resume missing %q", want)
+		}
+	}
+	if !strings.Contains(out.CoverLetter, "Matt Ji") {
+		t.Errorf("cover letter missing name")
+	}
+	// The optional external assets are skipped with a warning, not a failure.
+	if len(out.Warnings) != 2 {
+		t.Errorf("warnings = %v, want 2 (image + signature skipped)", out.Warnings)
+	}
+	if out.PDFError != "" {
+		if strings.Contains(out.PDFError, "typst not installed") {
+			t.Skipf("typst not installed on this host; skipping PDF assertions (%s)", out.PDFError)
+		}
+		t.Fatalf("pdf_error: %s", out.PDFError)
+	}
+	if !strings.HasSuffix(out.ResumePDF, "-resume.pdf") {
+		t.Errorf("resume_pdf = %q, want a *-resume.pdf link", out.ResumePDF)
+	}
+	if !strings.HasSuffix(out.CoverLetterPDF, "-cover.pdf") {
+		t.Errorf("cover_letter_pdf = %q, want a *-cover.pdf link", out.CoverLetterPDF)
+	}
+}
+
+// The same payload without basics.image / basics.signature must compile clean,
+// with no warnings.
+func TestCompileResumeWithoutOptionalAssets(t *testing.T) {
+	defer withTempArtifacts(t)()
+	out, err := compileResume(CompileInput{
+		JobDescription: "Senior Go engineer. Kubernetes, gRPC, PostgreSQL, Terraform.",
+		ResumeJSON:     jsonResumeVariant(t, "image", "signature"),
+	})
+	if err != nil {
+		t.Fatalf("compileResume(no assets): %v", err)
+	}
+	if len(out.Warnings) != 0 {
+		t.Errorf("warnings = %v, want none when basics.image/signature are absent", out.Warnings)
+	}
+	if !strings.Contains(out.Resume, "Matt Ji") {
+		t.Errorf("resume missing name")
+	}
+	if out.PDFError != "" && !strings.Contains(out.PDFError, "typst not installed") {
+		t.Fatalf("pdf_error: %s", out.PDFError)
+	}
+}
+
+// An unreachable / blocked external image URL must be skipped, not fail the call.
+func TestCompileResumeUnreachableImageURLIsSkipped(t *testing.T) {
+	defer withTempArtifacts(t)()
+	raw := jsonResumeVariant(t, "image", "signature")
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatal(err)
+	}
+	m["basics"].(map[string]any)["image"] = "http://127.0.0.1:1/blocked.png"
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
+		t.Fatal(err)
+	}
+	out, err := compileResume(CompileInput{
+		JobDescription: "Senior Go engineer. Kubernetes, gRPC.",
+		ResumeJSON:     b.String(),
+	})
+	if err != nil {
+		t.Fatalf("unreachable image must not fail the compile: %v", err)
+	}
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "basics.image skipped") {
+		t.Errorf("warnings = %v, want one basics.image-skipped warning", out.Warnings)
+	}
+	if !strings.Contains(out.Resume, "Matt Ji") {
+		t.Errorf("resume missing name")
+	}
+}
+
+// A tool failure (bad resume_json) is an MCP tool error result, never JSON-RPC
+// "method not found". An unknown method is still -32601.
+func TestToolsCallErrorIsNotMethodNotFound(t *testing.T) {
+	params := json.RawMessage(`{"name":"compile_resume","arguments":{"job_description":"x","resume_json":"not json"}}`)
+	res, rerr := handle("tools/call", params)
+	if rerr != nil {
+		t.Fatalf("tools/call returned JSON-RPC error %v; a bad payload is a tool error (isError), not a protocol error", rerr)
+	}
+	m, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("tools/call result is %T, want map", res)
+	}
+	if m["isError"] != true {
+		t.Errorf("isError = %v, want true for a bad resume_json", m["isError"])
+	}
+	if _, rerr := handle("nope/nope", nil); rerr == nil {
+		t.Errorf("unknown method must return a JSON-RPC error")
+	} else if code, _ := rerr["code"].(int); code != -32601 {
+		t.Errorf("unknown method code = %v, want -32601", rerr["code"])
+	}
+}
+
+// HTTP protocol: initialize answers (echoing a supported protocolVersion),
+// notifications/initialized is 202 with no body, tools/list has compile_resume,
+// and a JSON Resume tools/call succeeds end-to-end.
+func TestHTTPProtocolWithJSONResume(t *testing.T) {
+	defer withTempArtifacts(t)()
+	srv := httptest.NewServer(newMux())
+	defer srv.Close()
+
+	post := func(body string) (*http.Response, []byte) {
+		t.Helper()
+		resp, err := http.Post(srv.URL+"/", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, b
+	}
+
+	resp, body := post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("initialize status = %d", resp.StatusCode)
+	}
+	var initRes struct {
+		Result struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &initRes); err != nil {
+		t.Fatalf("initialize: %v: %s", err, body)
+	}
+	if initRes.Result.ProtocolVersion != "2025-06-18" {
+		t.Errorf("protocolVersion = %q, want echo of 2025-06-18", initRes.Result.ProtocolVersion)
+	}
+
+	// The notification must not be answered with -32601 (it takes no response).
+	resp, body = post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Errorf("notifications/initialized status = %d, want 202 (body %q)", resp.StatusCode, body)
+	}
+	if len(body) != 0 {
+		t.Errorf("notifications/initialized body = %q, want empty", body)
+	}
+
+	resp, body = post(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "compile_resume") {
+		t.Errorf("tools/list: status %d body %.200s", resp.StatusCode, body)
+	}
+
+	args, _ := json.Marshal(map[string]any{
+		"job_description": "Senior Go engineer. Kubernetes, gRPC, PostgreSQL, Terraform.",
+		"resume_json":     jsonResumeVariant(t, "image", "signature"),
+	})
+	call, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "compile_resume", "arguments": json.RawMessage(args)},
+	})
+	resp, body = post(string(call))
+	if resp.StatusCode != 200 {
+		t.Fatalf("tools/call status = %d: %.300s", resp.StatusCode, body)
+	}
+	var callRes struct {
+		Error  map[string]any `json:"error"`
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &callRes); err != nil {
+		t.Fatalf("tools/call response: %v: %.300s", err, body)
+	}
+	if callRes.Error != nil {
+		t.Fatalf("tools/call JSON-RPC error: %v", callRes.Error)
+	}
+	if callRes.Result.IsError {
+		t.Fatalf("tools/call isError: %.400s", callRes.Result.Content)
+	}
+	if len(callRes.Result.Content) == 0 {
+		t.Fatalf("tools/call returned no content")
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(callRes.Result.Content[0].Text), &out); err != nil {
+		t.Fatalf("tool text is not CompileOutput: %v", err)
+	}
+	if !strings.Contains(out.Resume, "Matt Ji") {
+		t.Errorf("resume missing name")
+	}
+	if out.PDFError != "" && !strings.Contains(out.PDFError, "typst not installed") {
+		t.Errorf("pdf_error: %s", out.PDFError)
+	}
+}
+
+// An HTTP tools/call with a broken resume_json returns a tool error result
+// (isError) with HTTP 200 — not {"error":{"code":-32601,"message":"method not
+// found"}}, which is what a live caller saw.
+func TestHTTPBadResumeIsIsErrorNotMethodNotFound(t *testing.T) {
+	defer withTempArtifacts(t)()
+	srv := httptest.NewServer(newMux())
+	defer srv.Close()
+
+	call := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"compile_resume","arguments":{"job_description":"x","resume_json":"not json"}}}`
+	resp, err := http.Post(srv.URL+"/", "application/json", strings.NewReader(call))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "method not found") {
+		t.Fatalf("bad payload came back as method not found: %s", body)
+	}
+	var res struct {
+		Result struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("response: %v: %s", err, body)
+	}
+	if !res.Result.IsError {
+		t.Errorf("isError = false, want true: %s", body)
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

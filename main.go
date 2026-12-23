@@ -75,6 +75,11 @@ type Resume struct {
 	Languages string       `json:"languages,omitempty"`
 	WorkAuth  string       `json:"workAuth,omitempty"`
 	Target    string       `json:"target,omitempty"`
+	// Optional asset pointers (JSON Resume basics.image / basics.signature, or
+	// the same keys in the flat shape). The compile is offline: these are never
+	// fetched. If set they are skipped with a warning instead of failing.
+	Image     string `json:"image,omitempty"`
+	Signature string `json:"signature,omitempty"`
 }
 
 type CompileInput struct {
@@ -83,12 +88,16 @@ type CompileInput struct {
 }
 
 type CompileOutput struct {
-	Resume         string `json:"resume"`
-	CoverLetter    string `json:"cover_letter"`
-	ResumePDF      string `json:"resume_pdf"`
-	CoverLetterPDF string `json:"cover_letter_pdf"`
-	PDFError       string `json:"pdf_error,omitempty"`
+	Resume         string   `json:"resume"`
+	CoverLetter    string   `json:"cover_letter"`
+	ResumePDF      string   `json:"resume_pdf"`
+	CoverLetterPDF string   `json:"cover_letter_pdf"`
+	PDFError       string   `json:"pdf_error,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
 }
+
+// version is stamped by the release build (-X main.version=vX.Y.Z).
+var version = "dev"
 
 var (
 	artifactsDir = envOr("ARTIFACTS_DIR", "/opt/resume-mcp/artifacts")
@@ -117,7 +126,225 @@ func newID(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// jsonResume is the JSON Resume (jsonresume.org) shape: basics.*, work[].name/
+// position/highlights, education[].studyType/area/institution, skills[] objects
+// with keywords. compile_resume accepts it as well as the flat shape above.
+// basics.image / basics.signature are optional pointers (often external URLs);
+// they are carried through and skipped with a warning, never fetched.
+type jsonResume struct {
+	Basics struct {
+		Name      string          `json:"name"`
+		Label     string          `json:"label"`
+		Email     string          `json:"email"`
+		Phone     string          `json:"phone"`
+		Summary   string          `json:"summary"`
+		URL       string          `json:"url"`
+		Image     string          `json:"image"`
+		Signature string          `json:"signature"`
+		Location  json.RawMessage `json:"location"`
+		Profiles  []struct {
+			Network  string `json:"network"`
+			Username string `json:"username"`
+			URL      string `json:"url"`
+		} `json:"profiles"`
+	} `json:"basics"`
+	Work []struct {
+		Name       string   `json:"name"`
+		Position   string   `json:"position"`
+		StartDate  string   `json:"startDate"`
+		EndDate    string   `json:"endDate"`
+		Highlights []string `json:"highlights"`
+		Summary    string   `json:"summary"`
+	} `json:"work"`
+	Education []struct {
+		Institution string `json:"institution"`
+		StudyType   string `json:"studyType"`
+		Area        string `json:"area"`
+		StartDate   string `json:"startDate"`
+		EndDate     string `json:"endDate"`
+	} `json:"education"`
+	Skills []struct {
+		Name     string   `json:"name"`
+		Keywords []string `json:"keywords"`
+	} `json:"skills"`
+	Languages []struct {
+		Language string `json:"language"`
+		Fluency  string `json:"fluency"`
+	} `json:"languages"`
+	Projects []struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		URL         string `json:"url"`
+		StartDate   string `json:"startDate"`
+		EndDate     string `json:"endDate"`
+	} `json:"projects"`
+}
+
+// isoMonth trims an ISO date ("2024-03-01") to the YYYY-MM the CV prints and
+// passes through anything that is not an ISO date.
+func isoMonth(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 7 && s[4] == '-' {
+		return s[:7]
+	}
+	return s
+}
+
+// bareURL drops the scheme so the contact line reads like the flat shape's
+// links ("github.com/shaoyanji", not "https://github.com/shaoyanji").
+func bareURL(u string) string {
+	u = strings.TrimSpace(u)
+	u = strings.TrimPrefix(u, "https://")
+	u = strings.TrimPrefix(u, "http://")
+	return strings.TrimRight(u, "/")
+}
+
+// jsonLocation accepts either a string or a JSON Resume location object.
+func jsonLocation(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var o struct {
+		City        string `json:"city"`
+		Region      string `json:"region"`
+		CountryCode string `json:"countryCode"`
+	}
+	if json.Unmarshal(raw, &o) != nil {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	for _, p := range []string{o.City, o.Region, o.CountryCode} {
+		if p = strings.TrimSpace(p); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// toResume flattens the JSON Resume shape onto the MCP's Resume contract.
+func (jr *jsonResume) toResume() *Resume {
+	r := &Resume{
+		Name:      strings.TrimSpace(jr.Basics.Name),
+		Email:     strings.TrimSpace(jr.Basics.Email),
+		Phone:     strings.TrimSpace(jr.Basics.Phone),
+		Location:  jsonLocation(jr.Basics.Location),
+		Summary:   strings.TrimSpace(jr.Basics.Summary),
+		Title:     strings.TrimSpace(jr.Basics.Label),
+		Image:     strings.TrimSpace(jr.Basics.Image),
+		Signature: strings.TrimSpace(jr.Basics.Signature),
+	}
+	if u := bareURL(jr.Basics.URL); u != "" {
+		r.Site = u
+	}
+	for _, p := range jr.Basics.Profiles {
+		if u := bareURL(p.URL); u != "" {
+			r.Links = append(r.Links, u)
+		}
+	}
+	for _, w := range jr.Work {
+		end := isoMonth(w.EndDate)
+		if end == "" {
+			end = "present"
+		}
+		bullets := w.Highlights
+		if len(bullets) == 0 && strings.TrimSpace(w.Summary) != "" {
+			bullets = []string{strings.TrimSpace(w.Summary)}
+		}
+		r.Work = append(r.Work, Work{
+			Title:   strings.TrimSpace(w.Position),
+			Company: strings.TrimSpace(w.Name),
+			Start:   isoMonth(w.StartDate),
+			End:     end,
+			Bullets: bullets,
+		})
+	}
+	for _, e := range jr.Education {
+		deg := strings.TrimSpace(e.StudyType)
+		if a := strings.TrimSpace(e.Area); a != "" {
+			if deg != "" {
+				deg += ", " + a
+			} else {
+				deg = a
+			}
+		}
+		year := isoMonth(e.StartDate)
+		switch y := isoMonth(e.EndDate); {
+		case y != "" && year != "" && y != year:
+			year += " — " + y
+		case y != "" && year == "":
+			year = y
+		}
+		r.Education = append(r.Education, Education{
+			Degree:      deg,
+			Institution: strings.TrimSpace(e.Institution),
+			Year:        year,
+		})
+	}
+	for _, s := range jr.Skills {
+		items := append([]string{}, s.Keywords...)
+		if len(items) == 0 && strings.TrimSpace(s.Name) != "" {
+			items = []string{strings.TrimSpace(s.Name)}
+		}
+		if len(items) == 0 {
+			continue
+		}
+		cat := strings.TrimSpace(s.Name)
+		if cat == "" {
+			cat = "Skills"
+		}
+		r.Stack = append(r.Stack, StackGroup{Category: cat, Items: items})
+		r.Skills = append(r.Skills, items...)
+	}
+	langs := make([]string, 0, len(jr.Languages))
+	for _, l := range jr.Languages {
+		s := strings.TrimSpace(l.Language)
+		if f := strings.TrimSpace(l.Fluency); f != "" {
+			s += " (" + f + ")"
+		}
+		if s != "" {
+			langs = append(langs, s)
+		}
+	}
+	r.Languages = strings.Join(langs, ", ")
+	for _, p := range jr.Projects {
+		period := isoMonth(p.StartDate)
+		if e := isoMonth(p.EndDate); e != "" {
+			if period != "" {
+				period += " — " + e
+			} else {
+				period = e
+			}
+		}
+		r.Projects = append(r.Projects, Project{
+			Name:    strings.TrimSpace(p.Name),
+			URL:     bareURL(p.URL),
+			Period:  period,
+			Summary: strings.TrimSpace(p.Description),
+		})
+	}
+	return r
+}
+
+// parseResume accepts both shapes: the flat contract (name/email/work[].title…)
+// and JSON Resume (basics.*, skills[] objects). A payload with "basics" is the
+// JSON Resume shape — the flat struct cannot take it (skills objects into
+// []string), which used to surface as the misleading "method not found".
 func parseResume(raw string) (*Resume, error) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &probe); err != nil {
+		return nil, err
+	}
+	if _, ok := probe["basics"]; ok {
+		var jr jsonResume
+		if err := json.Unmarshal([]byte(raw), &jr); err != nil {
+			return nil, err
+		}
+		return jr.toResume(), nil
+	}
 	var r Resume
 	if err := json.Unmarshal([]byte(raw), &r); err != nil {
 		return nil, err
@@ -717,6 +944,15 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 		"Sincerely,\n" + r.Name
 
 	out := &CompileOutput{Resume: sb.String(), CoverLetter: cl}
+	// Optional asset fields never fail the compile: nothing is fetched (the
+	// compile is offline). An external basics.image / basics.signature URL is
+	// skipped with a warning so the caller sees why it is not in the PDF.
+	if r.Image != "" {
+		out.Warnings = append(out.Warnings, "basics.image skipped (not fetched; offline compile): "+r.Image)
+	}
+	if r.Signature != "" {
+		out.Warnings = append(out.Warnings, "basics.signature skipped (not fetched; offline compile): "+r.Signature)
+	}
 	// Content-addressed cache: identical (job_description, resume_json) reuse the
 	// cached PDFs instead of re-generating/re-writing them. The CV PDF is the
 	// audited artifact (cv.typ + typeset + ATS); the cover is a simple PDF.
@@ -758,24 +994,50 @@ func toolResult(text string) map[string]any {
 	}
 }
 
-func handle(method string, params json.RawMessage) (any, bool) {
+func rpcErr(code int, msg string) map[string]any {
+	return map[string]any{"code": code, "message": msg}
+}
+
+// toolError is an MCP tool-execution error: a normal result with isError set.
+// A bad resume_json is the tool failing, not the method being unknown — it used
+// to come back as JSON-RPC -32601 "method not found".
+func toolError(text string) map[string]any {
+	return map[string]any{
+		"content": []map[string]string{{"type": "text", "text": text}},
+		"isError": true,
+	}
+}
+
+// handle dispatches one JSON-RPC method. It returns (result, nil) on success or
+// (nil, rpcError) for protocol-level errors. Tool failures are results with
+// isError set, never protocol errors.
+func handle(method string, params json.RawMessage) (any, map[string]any) {
 	switch method {
 	case "initialize":
+		pv := "2024-11-05"
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(params, &p)
+		switch p.ProtocolVersion {
+		case "2024-11-05", "2025-03-26", "2025-06-18":
+			pv = p.ProtocolVersion
+		}
 		return map[string]any{
-			"protocolVersion": "2024-11-05",
+			"protocolVersion": pv,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": "0.4.0"},
-		}, true
+			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": version},
+		}, nil
 	case "tools/list":
 		return toolsListResult{Tools: []map[string]any{
 			{
 				"name":        "compile_resume",
-				"description": "Compile a tailored resume + cover letter from a job description and resume.json. Returns the text AND audited PDF links (the CV is rendered with the cv.typ template and passes the typeset page-budget + ATS read-back audits).",
+				"description": "Compile a tailored resume + cover letter from a job description and resume.json. Returns the text AND audited PDF links (the CV is rendered with the cv.typ template and passes the typeset page-budget + ATS read-back audits). resume_json may be the flat shape or JSON Resume (basics.*); optional basics.image / basics.signature values are skipped with a warning (never fetched).",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"job_description": map[string]any{"type": "string", "description": "The job posting text."},
-						"resume_json":     map[string]any{"type": "string", "description": "resume.json as a JSON string."},
+						"resume_json":     map[string]any{"type": "string", "description": "resume.json as a JSON string (flat shape or JSON Resume)."},
 					},
 					"required": []string{"job_description", "resume_json"},
 				},
@@ -788,27 +1050,27 @@ func handle(method string, params json.RawMessage) (any, bool) {
 					"properties": map[string]any{"name": map[string]any{"type": "string"}},
 				},
 			},
-		}}, true
+		}}, nil
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
-			return toolResult("bad params"), false
+			return nil, rpcErr(-32602, "invalid params: "+err.Error())
 		}
 		switch p.Name {
 		case "compile_resume":
 			var in CompileInput
 			if err := json.Unmarshal(p.Arguments, &in); err != nil {
-				return toolResult("bad arguments"), false
+				return toolError("bad arguments: " + err.Error()), nil
 			}
 			out, err := compileResume(in)
 			if err != nil {
-				return toolResult("error: " + err.Error()), false
+				return toolError("compile_resume failed: " + err.Error()), nil
 			}
 			payload, _ := json.Marshal(out)
-			return toolResult(string(payload)), true
+			return toolResult(string(payload)), nil
 		case "hello":
 			var p2 struct {
 				Name string `json:"name"`
@@ -818,15 +1080,19 @@ func handle(method string, params json.RawMessage) (any, bool) {
 			if p2.Name != "" {
 				greeting = "hello, " + p2.Name
 			}
-			return toolResult(greeting), true
+			return toolResult(greeting), nil
 		}
-		return toolResult("unknown tool: " + p.Name), false
+		return nil, rpcErr(-32602, "unknown tool: "+p.Name)
 	case "ping":
-		return map[string]any{}, true
-	case "notifications/initialized":
-		return nil, false
+		return map[string]any{}, nil
+	case "resources/list":
+		return map[string]any{"resources": []any{}}, nil
+	case "prompts/list":
+		return map[string]any{"prompts": []any{}}, nil
+	case "logging/setLevel":
+		return map[string]any{}, nil
 	}
-	return map[string]any{"error": map[string]any{"code": -32601, "message": "method not found"}}, false
+	return nil, rpcErr(-32601, "method not found")
 }
 
 func jsonResp(w http.ResponseWriter, v any, status int) {
@@ -850,13 +1116,16 @@ func serveArtifact(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, f)
 }
 
-func main() {
-	http.HandleFunc("/artifacts/", serveArtifact)
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+// newMux wires the routes; main() serves it and tests point httptest at it.
+func newMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/artifacts/", serveArtifact)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			jsonResp(w, map[string]any{
 				"service":    "mcp-bountystash",
 				"status":     "ok",
+				"version":    version,
 				"how":        "POST JSON-RPC 2.0: initialize / tools/list / tools/call",
 				"artifacts":  artifactsDir,
 				"public_url": publicURL,
@@ -874,9 +1143,16 @@ func main() {
 			jsonResp(w, map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}}, 400)
 			return
 		}
-		res, ok := handle(req.Method, req.Params)
-		if !ok {
-			jsonResp(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "method not found"}}, 200)
+		// Notifications (notifications/initialized, notifications/cancelled, …)
+		// carry no id and take no JSON-RPC response: 202 Accepted. They used to
+		// fall through to -32601 "method not found".
+		if strings.HasPrefix(req.Method, "notifications/") {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		res, rerr := handle(req.Method, req.Params)
+		if rerr != nil {
+			jsonResp(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": rerr}, 200)
 			return
 		}
 		if res == nil {
@@ -885,6 +1161,10 @@ func main() {
 		}
 		jsonResp(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res}, 200)
 	})
+	return mux
+}
+
+func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -898,5 +1178,5 @@ func main() {
 			gcArtifacts(24*time.Hour, 256<<20)
 		}
 	}()
-	http.ListenAndServe(":"+port, nil)
+	http.ListenAndServe(":"+port, newMux())
 }
