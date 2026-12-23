@@ -334,15 +334,10 @@ type jsonResume struct {
 	Projects   []jsonResumeProject `json:"projects"`
 }
 
-// isoMonth trims an ISO date ("2024-03-01") to the YYYY-MM the CV prints and
-// passes through anything that is not an ISO date.
-func isoMonth(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 7 && s[4] == '-' {
-		return s[:7]
-	}
-	return s
-}
+// dateAsGiven returns the caller's date exactly as supplied. A faithful
+// compile does not rewrite dates: "2026-09-19" stays "2026-09-19" (the JSON
+// Resume schema allows YYYY, YYYY-MM or YYYY-MM-DD).
+func dateAsGiven(s string) string { return strings.TrimSpace(s) }
 
 // bareURL drops the scheme so the contact line reads like the flat shape's
 // links ("github.com/shaoyanji", not "https://github.com/shaoyanji").
@@ -417,7 +412,7 @@ func (jr *jsonResume) toResume() *Resume {
 		work = jr.Experience
 	}
 	for _, w := range work {
-		end := isoMonth(pick(w.EndDate, w.End))
+		end := dateAsGiven(pick(w.EndDate, w.End))
 		if end == "" {
 			end = "present"
 		}
@@ -431,7 +426,7 @@ func (jr *jsonResume) toResume() *Resume {
 		r.Work = append(r.Work, Work{
 			Title:   pick(w.Position, w.Title),
 			Company: pick(w.Name, w.Company),
-			Start:   isoMonth(pick(w.StartDate, w.Start)),
+			Start:   dateAsGiven(pick(w.StartDate, w.Start)),
 			End:     end,
 			Bullets: bullets,
 		})
@@ -445,8 +440,8 @@ func (jr *jsonResume) toResume() *Resume {
 				deg = a
 			}
 		}
-		year := isoMonth(pick(e.StartDate, e.Start, e.Year))
-		if y := isoMonth(pick(e.EndDate, e.End)); y != "" && year != "" && y != year {
+		year := dateAsGiven(pick(e.StartDate, e.Start, e.Year))
+		if y := dateAsGiven(pick(e.EndDate, e.End)); y != "" && year != "" && y != year {
 			year += " — " + y
 		} else if y != "" && year == "" {
 			year = y
@@ -491,8 +486,8 @@ func (jr *jsonResume) toResume() *Resume {
 	}
 	r.Languages = strings.Join(langs, ", ")
 	for _, p := range jr.Projects {
-		period := isoMonth(pick(p.StartDate, p.Start))
-		if e := isoMonth(pick(p.EndDate, p.End)); e != "" {
+		period := dateAsGiven(pick(p.StartDate, p.Start))
+		if e := dateAsGiven(pick(p.EndDate, p.End)); e != "" {
 			if period != "" {
 				period += " — " + e
 			} else {
