@@ -1124,6 +1124,12 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	if r.Signature != "" {
 		out.Warnings = append(out.Warnings, "basics.signature skipped (not fetched; offline compile): "+r.Signature)
 	}
+	if len(r.Work) == 0 {
+		out.Warnings = append(out.Warnings, "resume_json has no work/experience entries — the Experience section is empty")
+	}
+	if len(r.Skills) == 0 {
+		out.Warnings = append(out.Warnings, "resume_json has no skills entries — the Skills section is empty")
+	}
 	// Content-addressed cache: identical (job_description, resume_json) reuse the
 	// cached PDFs instead of re-generating/re-writing them. The CV PDF is the
 	// audited artifact (cv.typ + typeset + ATS); the cover is a simple PDF.

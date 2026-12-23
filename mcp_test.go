@@ -393,3 +393,23 @@ func TestContentKeyIncludesVersion(t *testing.T) {
 		t.Errorf("contentKey did not change with version (%s); cache would serve a stale artifact", a)
 	}
 }
+
+// A payload without work/skills must say so in the warnings instead of silently
+// producing a CV with empty Experience/Skills sections.
+func TestEmptySectionsWarn(t *testing.T) {
+	defer withTempArtifacts(t)()
+	raw := `{"basics":{"name":"Matt Ji","label":"Engineer","summary":"s"},
+	"education":[{"institution":"State","studyType":"BS","area":"CS","startDate":"2006","endDate":"2010"}],
+	"projects":[{"name":"Thing","description":"d","startDate":"2024-01"}]}`
+	out, err := compileResume(CompileInput{JobDescription: "senior go engineer", ResumeJSON: raw})
+	if err != nil {
+		t.Fatalf("compileResume: %v", err)
+	}
+	joined := strings.Join(out.Warnings, " | ")
+	if !strings.Contains(joined, "no work/experience entries") {
+		t.Errorf("warnings = %v, want a missing-work warning", out.Warnings)
+	}
+	if !strings.Contains(joined, "no skills entries") {
+		t.Errorf("warnings = %v, want a missing-skills warning", out.Warnings)
+	}
+}
