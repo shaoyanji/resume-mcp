@@ -1113,3 +1113,15 @@ func TestGermanCVByteIdenticalAcrossCompiles(t *testing.T) {
 		t.Errorf("two compiles differ: %s vs %s", a[:16], b[:16])
 	}
 }
+
+// The bullet list's item spacing must be at least its wrapped-line leading: at
+// 0.15em spacing against 0.5em leading, continuation lines were further apart
+// than separate bullets and the gaps sat in the wrong places.
+func TestCVListSpacingNotInverted(t *testing.T) {
+	if !strings.Contains(cvTemplate, "#set par(leading: 0.30em)") {
+		t.Errorf("bullet list paragraph leading is not pinned at 0.30em")
+	}
+	if !strings.Contains(cvTemplate, "spacing: if compact { 0.25em } else { 0.30em }") {
+		t.Errorf("bullet list item spacing is not 0.30em (0.25em compact)")
+	}
+}
