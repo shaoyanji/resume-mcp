@@ -560,3 +560,140 @@ func TestMissingDefaultResumeIsToolError(t *testing.T) {
 		t.Errorf("want isError tool error when default resume is missing")
 	}
 }
+
+// altResume is deliberately different from jsonResumeSample: any substitution
+// of the default resume is unmistakable.
+const altResume = `{"basics":{"name":"Grace Hopper","label":"Rear Admiral","summary":"Compiler pioneer"},
+"work":[{"name":"US Navy","position":"Rear Admiral","startDate":"1943-01","endDate":"1986-08","highlights":["Wrote the first compiler"]}],
+"skills":[{"name":"Compilers","keywords":["COBOL","FLOW-MATIC"]}]}`
+
+func compileCall(t *testing.T, args map[string]any) (map[string]any, string, bool) {
+	t.Helper()
+	call := map[string]any{"name": "compile_resume", "arguments": args}
+	b, _ := json.Marshal(call)
+	res, rerr := handle("tools/call", b)
+	if rerr != nil {
+		t.Fatalf("rpc error: %v", rerr)
+	}
+	m := res.(map[string]any)
+	text := ""
+	if c, ok := m["content"].([]map[string]string); ok && len(c) > 0 {
+		text = c[0]["text"]
+	}
+	return m, text, m["isError"] == true
+}
+
+// A supplied resume_json (string) is compiled — never silently replaced by the
+// default resume — and the response carries provenance (source_sha256,
+// used_default_resume: false).
+func TestSuppliedResumeStringIsNotReplacedByDefault(t *testing.T) {
+	defer withTempArtifacts(t)()
+	defer withDefaultResume(t, jsonResumeSample)()
+	m, text, isErr := compileCall(t, map[string]any{"job_description": "COBOL compilers", "resume_json": altResume})
+	if isErr {
+		t.Fatalf("isError: %s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("tool text: %v", err)
+	}
+	if !strings.Contains(out.Resume, "Grace Hopper") {
+		t.Errorf("supplied resume not compiled: %.200s", out.Resume)
+	}
+	if strings.Contains(out.Resume, "Matt Ji") {
+		t.Errorf("default resume substituted for the supplied payload")
+	}
+	if out.UsedDefaultResume {
+		t.Errorf("used_default_resume = true for a supplied resume_json")
+	}
+	if out.SourceSHA256 != sha256Hex(altResume) {
+		t.Errorf("source_sha256 = %s, want sha of the supplied payload", out.SourceSHA256)
+	}
+	_ = m
+}
+
+// Same for resume_json sent as a parsed JSON object.
+func TestSuppliedResumeObjectIsNotReplacedByDefault(t *testing.T) {
+	defer withTempArtifacts(t)()
+	defer withDefaultResume(t, jsonResumeSample)()
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(altResume), &obj); err != nil {
+		t.Fatal(err)
+	}
+	_, text, isErr := compileCall(t, map[string]any{"job_description": "COBOL compilers", "resume_json": obj})
+	if isErr {
+		t.Fatalf("isError: %s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("tool text: %v", err)
+	}
+	if !strings.Contains(out.Resume, "Grace Hopper") || strings.Contains(out.Resume, "Matt Ji") {
+		t.Errorf("object resume_json not compiled faithfully")
+	}
+	objBytes, _ := json.Marshal(obj) // the raw JSON of the object argument
+	if out.UsedDefaultResume || out.SourceSHA256 != sha256Hex(string(objBytes)) {
+		t.Errorf("provenance: used_default=%v sha=%s want=%s", out.UsedDefaultResume, out.SourceSHA256, sha256Hex(string(objBytes)))
+	}
+}
+
+// Malformed resume_json → explicit structured error (parse_error + source sha),
+// never a silent default-resume PDF.
+func TestMalformedResumeJSONIsStructuredError(t *testing.T) {
+	defer withTempArtifacts(t)()
+	defer withDefaultResume(t, jsonResumeSample)()
+	_, text, isErr := compileCall(t, map[string]any{"job_description": "x", "resume_json": "not json at all"})
+	if !isErr {
+		t.Fatalf("malformed resume_json must return isError; got: %.200s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("isError payload should be a structured CompileOutput: %v: %s", err, text)
+	}
+	if out.ParseError == "" {
+		t.Errorf("parse_error empty")
+	}
+	if out.UsedDefaultResume {
+		t.Errorf("used_default_resume = true after a parse error")
+	}
+	if out.SourceSHA256 != sha256Hex("not json at all") {
+		t.Errorf("source_sha256 = %q, want sha of the malformed payload", out.SourceSHA256)
+	}
+	if out.ResumePDF != "" || out.Resume != "" {
+		t.Errorf("a parse failure must not return a PDF")
+	}
+}
+
+// resume_json sent but empty is a caller error — NOT the default resume.
+func TestEmptyResumeJSONIsErrorNotDefault(t *testing.T) {
+	defer withTempArtifacts(t)()
+	defer withDefaultResume(t, jsonResumeSample)()
+	_, text, isErr := compileCall(t, map[string]any{"job_description": "x", "resume_json": ""})
+	if !isErr {
+		t.Fatalf("empty resume_json must be an error, got: %.200s", text)
+	}
+	if !strings.Contains(text, "resume_json was provided but is empty") {
+		t.Errorf("unexpected error text: %.200s", text)
+	}
+}
+
+// resume_json omitted → documented fallback: used_default_resume: true and the
+// source hash is the default resume's.
+func TestOmittedResumeJSONUsesDefaultWithProvenance(t *testing.T) {
+	defer withTempArtifacts(t)()
+	defer withDefaultResume(t, jsonResumeSample)()
+	_, text, isErr := compileCall(t, map[string]any{"job_description": "Kubernetes, Go"})
+	if isErr {
+		t.Fatalf("isError: %s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("tool text: %v", err)
+	}
+	if !out.UsedDefaultResume {
+		t.Errorf("used_default_resume = false for an omitted resume_json")
+	}
+	if out.SourceSHA256 != sha256Hex(jsonResumeSample) {
+		t.Errorf("source_sha256 = %q, want sha of the default resume", out.SourceSHA256)
+	}
+}

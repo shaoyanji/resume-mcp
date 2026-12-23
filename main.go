@@ -107,6 +107,13 @@ type Resume struct {
 type CompileInput struct {
 	JobDescription string `json:"job_description"`
 	ResumeJSON     string `json:"resume_json"`
+
+	// resumeJSONSet distinguishes "resume_json was not sent" (omitted / null →
+	// documented fallback to the default resume) from "resume_json was sent but
+	// empty" (a caller error — never silently replaced by the default).
+	resumeJSONSet bool
+	// usedDefault records that the handler substituted the default resume.
+	usedDefault bool
 }
 
 // UnmarshalJSON accepts resume_json as a JSON string (the documented form) or
@@ -125,10 +132,15 @@ func (c *CompileInput) UnmarshalJSON(b []byte) error {
 	switch {
 	case rj == "" || rj == "null":
 		c.ResumeJSON = ""
-	case len(rj) > 0 && rj[0] == '"':
-		return json.Unmarshal(raw.ResumeJSON, &c.ResumeJSON)
+		c.resumeJSONSet = false
+	case rj[0] == '"':
+		if err := json.Unmarshal(raw.ResumeJSON, &c.ResumeJSON); err != nil {
+			return err
+		}
+		c.resumeJSONSet = true
 	default:
 		c.ResumeJSON = rj
+		c.resumeJSONSet = true
 	}
 	return nil
 }
@@ -140,6 +152,14 @@ type CompileOutput struct {
 	CoverLetterPDF string   `json:"cover_letter_pdf"`
 	PDFError       string   `json:"pdf_error,omitempty"`
 	Warnings       []string `json:"warnings,omitempty"`
+	// Provenance of the document that was actually compiled: the sha256 of the
+	// effective resume_json and whether it was the server's default resume
+	// (only when the caller omitted resume_json). A caller can see at a glance
+	// that its payload — not the default — produced the artifacts.
+	UsedDefaultResume bool   `json:"used_default_resume"`
+	SourceSHA256      string `json:"source_sha256,omitempty"`
+	SourceBytes       int    `json:"source_bytes,omitempty"`
+	ParseError        string `json:"parse_error,omitempty"`
 }
 
 // version is stamped by the release build (-X main.version=vX.Y.Z).
@@ -900,13 +920,28 @@ func atsCheck(pdfPath string, d cvDoc) error {
 // identical inputs reuse the same PDF instead of re-generating/re-writing.
 var activeKey string
 
+// sha256Hex is the full lowercase sha256 of s.
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// templateHash pins the embedded cv.typ: an artifact is the product of the
+// compiler, the template and the inputs.
+var templateHash = func() string {
+	sum := sha256.Sum256([]byte(cvTemplate))
+	return hex.EncodeToString(sum[:])[:16]
+}()
+
 func contentKey(in CompileInput) string {
 	h := sha256.New()
-	// Salt with the build version: an artifact is the product of the compiler
-	// and the template, so a new release must not serve a PDF rendered by an
-	// older one (a fixed mapper would otherwise keep returning the stale
-	// broken artifact for the same input).
+	// Salt with the build version and the template hash: an artifact is the
+	// product of the compiler and the template, so a new release must not
+	// serve a PDF rendered by an older one, and distinct resume_json inputs can
+	// never collide with a default-resume artifact.
 	h.Write([]byte(version))
+	h.Write([]byte{0})
+	h.Write([]byte(templateHash))
 	h.Write([]byte{0})
 	h.Write([]byte(in.JobDescription))
 	h.Write([]byte{0})
@@ -1159,7 +1194,13 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 		"I would welcome the chance to discuss how I can contribute to your team.\n\n" +
 		"Sincerely,\n" + r.Name
 
-	out := &CompileOutput{Resume: sb.String(), CoverLetter: cl}
+	out := &CompileOutput{
+		Resume:            sb.String(),
+		CoverLetter:       cl,
+		UsedDefaultResume: in.usedDefault,
+		SourceSHA256:      sha256Hex(in.ResumeJSON),
+		SourceBytes:       len(in.ResumeJSON),
+	}
 	// Optional asset fields never fail the compile: nothing is fetched (the
 	// compile is offline). An external basics.image / basics.signature URL is
 	// skipped with a warning so the caller sees why it is not in the PDF.
@@ -1174,6 +1215,9 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	}
 	if len(r.Skills) == 0 {
 		out.Warnings = append(out.Warnings, "resume_json has no skills entries — the Skills section is empty")
+	}
+	if r.Name == "" && len(r.Work) == 0 && len(r.Education) == 0 && len(r.Projects) == 0 {
+		out.Warnings = append(out.Warnings, "resume_json parsed but no recognizable resume fields were mapped (expected a JSON Resume v1.0.0 document: basics/work/education/skills/projects)")
 	}
 	// Content-addressed cache: identical (job_description, resume_json) reuse the
 	// cached PDFs instead of re-generating/re-writing them. The CV PDF is the
@@ -1307,20 +1351,35 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				log.Printf("compile_resume: bad arguments: %v", err)
 				return toolError("bad arguments: " + err.Error()), nil
 			}
-			if strings.TrimSpace(in.ResumeJSON) == "" {
+			// Omitted resume_json (key absent or null) → documented fallback to
+			// the default resume. A resume_json that was SENT but is empty is a
+			// caller error: never silently substitute the default for it.
+			if !in.resumeJSONSet {
 				d, derr := loadDefaultResume()
 				if derr != nil {
 					return toolError(derr.Error()), nil
 				}
 				in.ResumeJSON = d
-				log.Printf("compile_resume: no resume_json given — using the default resume (%d bytes)", len(in.ResumeJSON))
+				in.usedDefault = true
+			} else if strings.TrimSpace(in.ResumeJSON) == "" {
+				return toolError("resume_json was provided but is empty: pass a JSON Resume v1.0.0 document, or omit resume_json to use the default resume"), nil
 			}
-			log.Printf("compile_resume: jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t",
-				len(in.JobDescription), len(in.ResumeJSON),
+			log.Printf("compile_resume: jd_bytes=%d resume_json_bytes=%d resume_json_present=%t used_default_resume=%t sha256=%s has_image=%t has_signature=%t",
+				len(in.JobDescription), len(in.ResumeJSON), in.resumeJSONSet, in.usedDefault, sha256Hex(in.ResumeJSON)[:12],
 				strings.Contains(in.ResumeJSON, `"image"`), strings.Contains(in.ResumeJSON, `"signature"`))
 			out, err := compileResume(in)
 			if err != nil {
-				return toolError("compile_resume failed: " + err.Error()), nil
+				// Structured failure: parse_error + source sha of the payload the
+				// caller sent — never a default-resume PDF as if it matched.
+				eo := &CompileOutput{
+					ParseError:        err.Error(),
+					SourceSHA256:      sha256Hex(in.ResumeJSON),
+					SourceBytes:       len(in.ResumeJSON),
+					UsedDefaultResume: in.usedDefault,
+					Warnings:          []string{"resume_json was not compiled; no PDF was produced"},
+				}
+				payload, _ := json.Marshal(eo)
+				return toolError(string(payload)), nil
 			}
 			payload, _ := json.Marshal(out)
 			return toolResult(string(payload)), nil
