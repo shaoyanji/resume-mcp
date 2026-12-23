@@ -393,6 +393,7 @@ func (jr *jsonResume) toResume() *Resume {
 		})
 	}
 	skills := append(append([]skillEntry{}, jr.Skills...), jr.Stack...)
+	var unnamed []string
 	for _, s := range skills {
 		items := append([]string{}, s.Keywords...)
 		if len(items) == 0 && strings.TrimSpace(s.Name) != "" {
@@ -401,12 +402,17 @@ func (jr *jsonResume) toResume() *Resume {
 		if len(items) == 0 {
 			continue
 		}
-		cat := strings.TrimSpace(s.Name)
-		if cat == "" {
-			cat = "Skills"
+		if strings.TrimSpace(s.Name) == "" {
+			// bare-string skills share one "Skills" group instead of one group each
+			unnamed = append(unnamed, items...)
+			continue
 		}
-		r.Stack = append(r.Stack, StackGroup{Category: cat, Items: items})
+		r.Stack = append(r.Stack, StackGroup{Category: strings.TrimSpace(s.Name), Items: items})
 		r.Skills = append(r.Skills, items...)
+	}
+	if len(unnamed) > 0 {
+		r.Stack = append(r.Stack, StackGroup{Category: "Skills", Items: unnamed})
+		r.Skills = append(r.Skills, unnamed...)
 	}
 	langs := make([]string, 0, len(jr.Languages))
 	for _, l := range jr.Languages {
@@ -851,6 +857,12 @@ var activeKey string
 
 func contentKey(in CompileInput) string {
 	h := sha256.New()
+	// Salt with the build version: an artifact is the product of the compiler
+	// and the template, so a new release must not serve a PDF rendered by an
+	// older one (a fixed mapper would otherwise keep returning the stale
+	// broken artifact for the same input).
+	h.Write([]byte(version))
+	h.Write([]byte{0})
 	h.Write([]byte(in.JobDescription))
 	h.Write([]byte{0})
 	h.Write([]byte(in.ResumeJSON))

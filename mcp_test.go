@@ -378,3 +378,18 @@ func TestJSONResumeAliasFieldsMap(t *testing.T) {
 		t.Errorf("cvDoc work = %+v", d.Work)
 	}
 }
+
+// The artifact cache key must change with the build version: otherwise a fixed
+// compiler keeps serving the stale PDF rendered by the older build for the same
+// (job_description, resume_json) input.
+func TestContentKeyIncludesVersion(t *testing.T) {
+	in := CompileInput{JobDescription: "jd", ResumeJSON: "r"}
+	old := version
+	a := contentKey(in)
+	version = old + "-next"
+	b := contentKey(in)
+	version = old
+	if a == b {
+		t.Errorf("contentKey did not change with version (%s); cache would serve a stale artifact", a)
+	}
+}
