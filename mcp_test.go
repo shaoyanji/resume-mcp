@@ -339,3 +339,42 @@ func TestRecordStringsMirrorsProjectCap(t *testing.T) {
 		}
 	}
 }
+
+// A payload that mixes flat-shape work fields (title/company/start/end/bullets)
+// into the JSON Resume envelope used to render a blank Experience section (the
+// JSON Resume mapper only read name/position/startDate/endDate/highlights).
+// Aliases must map: "experience" for "work", title/company, string skills, etc.
+func TestJSONResumeAliasFieldsMap(t *testing.T) {
+	raw := `{"basics":{"name":"Matt Ji","label":"Engineer","email":"m@x.com","summary":"s"},
+	"experience":[{"title":"Founder","company":"Bountystash","start":"2020-06","end":"2025-08","bullets":["Built things"]}],
+	"skills":["Go","Kubernetes"],
+	"education":[{"school":"State","degree":"BS CS","year":"2019"}],
+	"projects":[{"title":"Thing","summary":"A thing","start":"2024-01"}]}`
+	r, err := parseResume(raw)
+	if err != nil {
+		t.Fatalf("parseResume: %v", err)
+	}
+	if len(r.Work) != 1 || r.Work[0].Title != "Founder" || r.Work[0].Company != "Bountystash" {
+		t.Fatalf("work = %+v, want Founder at Bountystash", r.Work)
+	}
+	if len(r.Work[0].Bullets) != 1 || r.Work[0].Bullets[0] != "Built things" {
+		t.Errorf("bullets = %v", r.Work[0].Bullets)
+	}
+	if len(r.Skills) != 2 || r.Skills[0] != "Go" {
+		t.Errorf("skills = %v, want [Go Kubernetes]", r.Skills)
+	}
+	if len(r.Education) != 1 || r.Education[0].Institution != "State" || r.Education[0].Degree != "BS CS" {
+		t.Errorf("education = %+v", r.Education)
+	}
+	if len(r.Projects) != 1 || r.Projects[0].Name != "Thing" {
+		t.Errorf("projects = %+v", r.Projects)
+	}
+	// The rendered cv record must carry the experience through.
+	d, err := buildCVJSON(r, "senior go engineer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Work) != 1 || d.Work[0].Title != "Bountystash" || d.Work[0].Role != "Founder" {
+		t.Errorf("cvDoc work = %+v", d.Work)
+	}
+}

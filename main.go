@@ -132,13 +132,124 @@ func newID(n int) string {
 // with keywords. compile_resume accepts it as well as the flat shape above.
 // basics.image / basics.signature are optional pointers (often external URLs);
 // they are carried through and skipped with a warning, never fetched.
+type jsonResumeWork struct {
+	Name       string   `json:"name"`
+	Company    string   `json:"company"`
+	Position   string   `json:"position"`
+	Title      string   `json:"title"`
+	StartDate  string   `json:"startDate"`
+	Start      string   `json:"start"`
+	EndDate    string   `json:"endDate"`
+	End        string   `json:"end"`
+	Highlights []string `json:"highlights"`
+	Bullets    []string `json:"bullets"`
+	Summary    string   `json:"summary"`
+}
+
+type jsonResumeEducation struct {
+	Institution string `json:"institution"`
+	School      string `json:"school"`
+	StudyType   string `json:"studyType"`
+	Degree      string `json:"degree"`
+	Area        string `json:"area"`
+	Field       string `json:"field"`
+	StartDate   string `json:"startDate"`
+	Start       string `json:"start"`
+	EndDate     string `json:"endDate"`
+	End         string `json:"end"`
+	Year        string `json:"year"`
+}
+
+// skillEntry accepts a JSON Resume skill object ({name, keywords}) and a bare
+// string; some callers send skills as ["Go", "Kubernetes"].
+type skillEntry struct {
+	Name     string
+	Keywords []string
+}
+
+func (s *skillEntry) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err != nil {
+			return err
+		}
+		s.Keywords = []string{str}
+		return nil
+	}
+	var o struct {
+		Name     string   `json:"name"`
+		Keywords []string `json:"keywords"`
+		Items    []string `json:"items"`
+	}
+	if err := json.Unmarshal(b, &o); err != nil {
+		return err
+	}
+	s.Name = o.Name
+	s.Keywords = o.Keywords
+	if len(s.Keywords) == 0 {
+		s.Keywords = o.Items
+	}
+	return nil
+}
+
+// langEntry accepts a JSON Resume language object and a bare string.
+type langEntry struct {
+	Language string
+	Fluency  string
+}
+
+func (l *langEntry) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err != nil {
+			return err
+		}
+		l.Language = str
+		return nil
+	}
+	var o struct {
+		Language string `json:"language"`
+		Fluency  string `json:"fluency"`
+	}
+	if err := json.Unmarshal(b, &o); err != nil {
+		return err
+	}
+	l.Language, l.Fluency = o.Language, o.Fluency
+	return nil
+}
+
+type jsonResumeProject struct {
+	Name        string `json:"name"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Summary     string `json:"summary"`
+	URL         string `json:"url"`
+	StartDate   string `json:"startDate"`
+	Start       string `json:"start"`
+	EndDate     string `json:"endDate"`
+	End         string `json:"end"`
+}
+
+// jsonResume is the JSON Resume (jsonresume.org) shape: basics.*, work[].name/
+// position/highlights, education[].studyType/area/institution, skills[] objects
+// with keywords. compile_resume accepts it as well as the flat shape above.
+// basics.image / basics.signature are optional pointers (often external URLs);
+// they are carried through and skipped with a warning, never fetched.
+//
+// Field aliases (company/title/start/end/bullets, experience, string skills,
+// etc.) are accepted too: callers mix the flat MCP shape into the JSON Resume
+// envelope, and a "work" entry spelled the flat way used to map to nothing —
+// an empty Experience section.
 type jsonResume struct {
 	Basics struct {
 		Name      string          `json:"name"`
 		Label     string          `json:"label"`
+		Title     string          `json:"title"`
+		Headline  string          `json:"headline"`
 		Email     string          `json:"email"`
 		Phone     string          `json:"phone"`
 		Summary   string          `json:"summary"`
+		Bio       string          `json:"bio"`
 		URL       string          `json:"url"`
 		Image     string          `json:"image"`
 		Signature string          `json:"signature"`
@@ -149,36 +260,13 @@ type jsonResume struct {
 			URL      string `json:"url"`
 		} `json:"profiles"`
 	} `json:"basics"`
-	Work []struct {
-		Name       string   `json:"name"`
-		Position   string   `json:"position"`
-		StartDate  string   `json:"startDate"`
-		EndDate    string   `json:"endDate"`
-		Highlights []string `json:"highlights"`
-		Summary    string   `json:"summary"`
-	} `json:"work"`
-	Education []struct {
-		Institution string `json:"institution"`
-		StudyType   string `json:"studyType"`
-		Area        string `json:"area"`
-		StartDate   string `json:"startDate"`
-		EndDate     string `json:"endDate"`
-	} `json:"education"`
-	Skills []struct {
-		Name     string   `json:"name"`
-		Keywords []string `json:"keywords"`
-	} `json:"skills"`
-	Languages []struct {
-		Language string `json:"language"`
-		Fluency  string `json:"fluency"`
-	} `json:"languages"`
-	Projects []struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		URL         string `json:"url"`
-		StartDate   string `json:"startDate"`
-		EndDate     string `json:"endDate"`
-	} `json:"projects"`
+	Work       []jsonResumeWork `json:"work"`
+	Experience []jsonResumeWork `json:"experience"`
+	Education  []jsonResumeEducation `json:"education"`
+	Skills     []skillEntry `json:"skills"`
+	Stack      []skillEntry `json:"stack"`
+	Languages  []langEntry  `json:"languages"`
+	Projects   []jsonResumeProject `json:"projects"`
 }
 
 // isoMonth trims an ISO date ("2024-03-01") to the YYYY-MM the CV prints and
@@ -226,15 +314,28 @@ func jsonLocation(raw json.RawMessage) string {
 	return strings.Join(parts, ", ")
 }
 
+// pick returns the first non-empty (trimmed) value.
+func pick(vs ...string) string {
+	for _, v := range vs {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // toResume flattens the JSON Resume shape onto the MCP's Resume contract.
+// Field aliases are resolved with pick() so a payload that mixes the flat
+// MCP names (title/company/start/bullets) into the JSON Resume envelope maps
+// to a real Experience/Skills section instead of rendering blank.
 func (jr *jsonResume) toResume() *Resume {
 	r := &Resume{
 		Name:      strings.TrimSpace(jr.Basics.Name),
 		Email:     strings.TrimSpace(jr.Basics.Email),
 		Phone:     strings.TrimSpace(jr.Basics.Phone),
 		Location:  jsonLocation(jr.Basics.Location),
-		Summary:   strings.TrimSpace(jr.Basics.Summary),
-		Title:     strings.TrimSpace(jr.Basics.Label),
+		Summary:   pick(jr.Basics.Summary, jr.Basics.Bio),
+		Title:     pick(jr.Basics.Label, jr.Basics.Title, jr.Basics.Headline),
 		Image:     strings.TrimSpace(jr.Basics.Image),
 		Signature: strings.TrimSpace(jr.Basics.Signature),
 	}
@@ -246,46 +347,53 @@ func (jr *jsonResume) toResume() *Resume {
 			r.Links = append(r.Links, u)
 		}
 	}
-	for _, w := range jr.Work {
-		end := isoMonth(w.EndDate)
+	work := jr.Work
+	if len(work) == 0 {
+		work = jr.Experience
+	}
+	for _, w := range work {
+		end := isoMonth(pick(w.EndDate, w.End))
 		if end == "" {
 			end = "present"
 		}
 		bullets := w.Highlights
+		if len(bullets) == 0 {
+			bullets = w.Bullets
+		}
 		if len(bullets) == 0 && strings.TrimSpace(w.Summary) != "" {
 			bullets = []string{strings.TrimSpace(w.Summary)}
 		}
 		r.Work = append(r.Work, Work{
-			Title:   strings.TrimSpace(w.Position),
-			Company: strings.TrimSpace(w.Name),
-			Start:   isoMonth(w.StartDate),
+			Title:   pick(w.Position, w.Title),
+			Company: pick(w.Name, w.Company),
+			Start:   isoMonth(pick(w.StartDate, w.Start)),
 			End:     end,
 			Bullets: bullets,
 		})
 	}
 	for _, e := range jr.Education {
-		deg := strings.TrimSpace(e.StudyType)
-		if a := strings.TrimSpace(e.Area); a != "" {
+		deg := pick(e.StudyType, e.Degree)
+		if a := pick(e.Area, e.Field); a != "" {
 			if deg != "" {
 				deg += ", " + a
 			} else {
 				deg = a
 			}
 		}
-		year := isoMonth(e.StartDate)
-		switch y := isoMonth(e.EndDate); {
-		case y != "" && year != "" && y != year:
+		year := isoMonth(pick(e.StartDate, e.Start, e.Year))
+		if y := isoMonth(pick(e.EndDate, e.End)); y != "" && year != "" && y != year {
 			year += " — " + y
-		case y != "" && year == "":
+		} else if y != "" && year == "" {
 			year = y
 		}
 		r.Education = append(r.Education, Education{
 			Degree:      deg,
-			Institution: strings.TrimSpace(e.Institution),
+			Institution: pick(e.Institution, e.School),
 			Year:        year,
 		})
 	}
-	for _, s := range jr.Skills {
+	skills := append(append([]skillEntry{}, jr.Skills...), jr.Stack...)
+	for _, s := range skills {
 		items := append([]string{}, s.Keywords...)
 		if len(items) == 0 && strings.TrimSpace(s.Name) != "" {
 			items = []string{strings.TrimSpace(s.Name)}
@@ -312,8 +420,8 @@ func (jr *jsonResume) toResume() *Resume {
 	}
 	r.Languages = strings.Join(langs, ", ")
 	for _, p := range jr.Projects {
-		period := isoMonth(p.StartDate)
-		if e := isoMonth(p.EndDate); e != "" {
+		period := isoMonth(pick(p.StartDate, p.Start))
+		if e := isoMonth(pick(p.EndDate, p.End)); e != "" {
 			if period != "" {
 				period += " — " + e
 			} else {
@@ -321,13 +429,57 @@ func (jr *jsonResume) toResume() *Resume {
 			}
 		}
 		r.Projects = append(r.Projects, Project{
-			Name:    strings.TrimSpace(p.Name),
+			Name:    pick(p.Name, p.Title),
 			URL:     bareURL(p.URL),
 			Period:  period,
-			Summary: strings.TrimSpace(p.Description),
+			Summary: pick(p.Description, p.Summary),
 		})
 	}
 	return r
+}
+
+// shapeSummary describes a resume_json payload's structure without its values
+// (top-level keys, first-item keys of the array fields, scalar vs object) so a
+// mis-mapped payload can be diagnosed from the server log with no PII.
+func shapeSummary(raw string) string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &m) != nil {
+		return "invalid-json"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("keys=" + strings.Join(keys, ","))
+	for _, k := range []string{"work", "experience", "skills", "stack", "projects", "education", "languages"} {
+		v, ok := m[k]
+		if !ok {
+			continue
+		}
+		var arr []json.RawMessage
+		if json.Unmarshal(v, &arr) != nil {
+			b.WriteString(" " + k + "=non-array")
+			continue
+		}
+		if len(arr) == 0 {
+			b.WriteString(" " + k + "=[]")
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(arr[0], &obj) == nil {
+			kk := make([]string, 0, len(obj))
+			for x := range obj {
+				kk = append(kk, x)
+			}
+			sort.Strings(kk)
+			fmt.Fprintf(&b, " %s[%d]={%s}", k, len(arr), strings.Join(kk, ","))
+		} else {
+			fmt.Fprintf(&b, " %s[%d]=scalar", k, len(arr))
+		}
+	}
+	return b.String()
 }
 
 // parseResume accepts both shapes: the flat contract (name/email/work[].title…)
@@ -897,6 +1049,7 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bad resume_json: %w", err)
 	}
+	log.Printf("compile_resume: resume shape: %s", shapeSummary(in.ResumeJSON))
 	kws := keywords(in.JobDescription)
 	matched := matches(r, kws)
 
