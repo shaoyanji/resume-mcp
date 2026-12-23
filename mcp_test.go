@@ -8,6 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -86,7 +89,9 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		list := []any{}
 		for _, gid := range f.order {
 			for name, content := range f.gists[gid] {
-				h.Write([]byte(gid)); h.Write([]byte(name)); h.Write([]byte(content))
+				h.Write([]byte(gid))
+				h.Write([]byte(name))
+				h.Write([]byte(content))
 			}
 			list = append(list, f.docLocked(gid))
 		}
@@ -595,7 +600,6 @@ func TestCompileResumeByGitHubHandle(t *testing.T) {
 	}
 }
 
-
 func TestGetResumeToolAndSchema(t *testing.T) {
 	withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"resume.json": jsonResumeSample}})
 	res, rerr := handle("tools/call", json.RawMessage(`{"name":"get_resume","arguments":{"github_handle":"octocat"}}`))
@@ -634,7 +638,6 @@ func TestGetResumeToolAndSchema(t *testing.T) {
 		}
 	}
 }
-
 
 func TestResumeJSONAsObject(t *testing.T) {
 	defer withTempArtifacts(t)()
@@ -712,7 +715,6 @@ func TestMissingGitHubHandleIsStructuredError(t *testing.T) {
 		t.Errorf("no PDF expected on an input error")
 	}
 }
-
 
 // altResume is deliberately different from jsonResumeSample: any substitution
 // of some other resume is unmistakable.
@@ -989,5 +991,125 @@ func TestGistResumeWithImageSignatureWarns(t *testing.T) {
 	}
 	if !strings.Contains(out.Resume, "Matt Ji") {
 		t.Errorf("resume not compiled from the gist")
+	}
+}
+
+// germanSample is a small JSON Resume v1.0.0 document in German (the shape of
+// the user's lebenslauf.json gist: basics with an object location + email).
+const germanSample = `{"basics":{"name":"Matt Ji","label":"Systemingenieur","email":"matt@bountystash.com","location":{"city":"Gutach im Breisgau","region":"Baden-Württemberg","countryCode":"DE"},"url":"https://www.bountystash.com","summary":"Ingenieur und Risikoanalyst.","profiles":[{"network":"GitHub","url":"https://github.com/shaoyanji"}]},"work":[{"name":"Bountystash","position":"Gründer","startDate":"2020-06-01","endDate":"2025-08-19","highlights":["Entwickelte Modelle für Energieportfolios."]}],"education":[{"institution":"Albert-Ludwigs-Universität Freiburg","studyType":"Master of Science","area":"Erneuerbare-Energien-Management","startDate":"2011-11-01","endDate":"2014-02-01"}],"skills":[{"name":"Web-Entwicklung","keywords":["HTML","CSS"]}],"languages":[{"language":"Deutsch","fluency":"C1"}]}`
+
+// language "de" resolves lebenslauf.json from the user's gist — not resume.json.
+func TestCompileGermanResolvesLebenslaufFromGist(t *testing.T) {
+	defer withTempArtifacts(t)()
+	withFakeGitHub(t, "octocat", map[string]map[string]string{
+		"g-en": {"resume.json": jsonResumeSample},
+		"g-de": {"lebenslauf.json": germanSample},
+	})
+	_, text, isErr := compileCall(t, map[string]any{"github_handle": "octocat", "language": "de", "job_description": "Go Kubernetes"})
+	if isErr {
+		t.Fatalf("isError: %.300s", text)
+	}
+	var out CompileOutput
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("tool text: %v", err)
+	}
+	if out.SourceGistID != "g-de" {
+		t.Errorf("source_gist_id = %q, want the lebenslauf gist g-de", out.SourceGistID)
+	}
+	if !strings.Contains(out.Resume, "Berufserfahrung") || !strings.Contains(out.Resume, "Gründer") {
+		t.Errorf("German resume text wrong: %.300s", out.Resume)
+	}
+	if strings.Contains(out.Resume, "TAILORED RESUME") || strings.Contains(out.Resume, "Experience:") {
+		t.Errorf("English headings leaked into the German output")
+	}
+	if out.PDFError != "" && !strings.Contains(out.PDFError, "typst not installed") {
+		t.Errorf("pdf_error: %s", out.PDFError)
+	}
+}
+
+// A filename of lebenslauf.json implies German even without language.
+func TestLebenslaufFilenameImpliesGerman(t *testing.T) {
+	if normalizeLang("", "lebenslauf.json") != "de" || normalizeLang("", "resume.json") != "en" {
+		t.Errorf("normalizeLang filename inference wrong")
+	}
+	if resumeFilename("de", "") != "lebenslauf.json" || resumeFilename("en", "") != "resume.json" {
+		t.Errorf("resumeFilename wrong: %q %q", resumeFilename("de", ""), resumeFilename("en", ""))
+	}
+	if resumeFilename("de", "custom.json") != "custom.json" {
+		t.Errorf("explicit filename must win")
+	}
+}
+
+// The German CV record: German label set, the portrait, and a Ziel line.
+func TestGermanCVDocHasLabelsAndPhoto(t *testing.T) {
+	r, err := parseResume(germanSample)
+	if err != nil {
+		t.Fatalf("parseResume: %v", err)
+	}
+	d, err := buildCVJSONLang(r, "Go Kubernetes", "de")
+	if err != nil {
+		t.Fatalf("buildCVJSONLang: %v", err)
+	}
+	if d.Lang != "de" {
+		t.Errorf("lang = %q", d.Lang)
+	}
+	if d.Labels["experience"] != "Berufserfahrung" || d.Labels["education"] != "Ausbildung" ||
+		d.Labels["skills"] != "Kenntnisse" || d.Labels["languages"] != "Sprachen" || d.Labels["cv"] != "Lebenslauf" {
+		t.Errorf("labels = %v", d.Labels)
+	}
+	if d.Photo != "headshot.png" {
+		t.Errorf("photo = %q, want headshot.png", d.Photo)
+	}
+	if !strings.HasPrefix(d.Profile.Target, "Ziel: ") {
+		t.Errorf("target = %q", d.Profile.Target)
+	}
+	if d.Work[0].Period != "2020-06-01 — 2025-08-19" {
+		t.Errorf("period = %q (dates must be verbatim)", d.Work[0].Period)
+	}
+	// English gets no photo and English labels.
+	en, _ := buildCVJSONLang(r, "", "en")
+	if en.Photo != "" || en.Labels["experience"] != "Experience" || en.Lang != "en" {
+		t.Errorf("English doc wrong: photo=%q labels=%v lang=%q", en.Photo, en.Labels, en.Lang)
+	}
+}
+
+// The portrait asset is the site's pinned headshot (same bytes, embedded).
+func TestHeadshotAssetIsPinned(t *testing.T) {
+	if len(headshotPNG) == 0 {
+		t.Fatal("headshot not embedded")
+	}
+	if headshotSHA != "e2a28fd598e37dc05e252297b4efe91bb357af9e2eac29785d1a9c4b5969094c" {
+		// sha256 hex of the Cloudinary asset pinned by lib/matt-site.nix
+		// (sha256-4qKP1ZjjfcBeJSKXtO/pG7NXr54urCl4XRqcS1lpCUw=).
+		t.Errorf("headshot sha = %s", headshotSHA)
+	}
+}
+
+// Two independent compiles of the same German input are byte-identical.
+func TestGermanCVByteIdenticalAcrossCompiles(t *testing.T) {
+	if _, err := exec.LookPath("typst"); err != nil {
+		t.Skip("typst not installed")
+	}
+	r, err := parseResume(germanSample)
+	if err != nil {
+		t.Fatalf("parseResume: %v", err)
+	}
+	read := func() string {
+		defer withTempArtifacts(t)()
+		activeKey = "determinism-probe"
+		defer func() { activeKey = "" }()
+		link, err := renderCV(r, "Go Kubernetes", "de")
+		if err != nil {
+			t.Fatalf("renderCV: %v", err)
+		}
+		b, err := os.ReadFile(filepath.Join(artifactsDir, filepath.Base(link)))
+		if err != nil {
+			t.Fatalf("read artifact: %v", err)
+		}
+		return sha256Hex(string(b))
+	}
+	a, b := read(), read()
+	if a != b {
+		t.Errorf("two compiles differ: %s vs %s", a[:16], b[:16])
 	}
 }

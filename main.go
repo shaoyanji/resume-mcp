@@ -28,6 +28,13 @@ import (
 //go:embed cv.typ
 var cvTemplate string
 
+//go:embed headshot.png
+var headshotPNG []byte
+
+// headshotSHA pins the portrait: the same Cloudinary asset the site's German
+// CV pins by hash (lib/matt-site.nix headshot) — an embedded copy, never fetched.
+var headshotSHA = sha256Hex(string(headshotPNG))
+
 type Work struct {
 	Title   string   `json:"title"`
 	Company string   `json:"company"`
@@ -87,10 +94,13 @@ type CompileInput struct {
 	// The only required input: the GitHub handle whose resume.json Gist the
 	// server resolves (github.com/<handle> gists). No resume payload, no URLs.
 	GitHubHandle   string `json:"github_handle"`
-	JobDescription string `json:"job_description"` // optional: tailor when given
+	JobDescription string `json:"job_description"`   // optional: tailor when given
 	GistID         string `json:"gist_id,omitempty"` // optional: pick a specific gist
-	Filename       string `json:"filename,omitempty"` // optional: default resume.json
-	Refresh        bool   `json:"refresh,omitempty"` // bypass the gist cache
+	// Language selects the resume document: "en" (default) reads resume.json,
+	// "de" reads lebenslauf.json and compiles the German CV with its portrait.
+	Language string `json:"language,omitempty"`
+	Filename string `json:"filename,omitempty"` // optional: overrides the per-language default
+	Refresh  bool   `json:"refresh,omitempty"`  // bypass the gist cache
 	// Deprecated test override: an inline resume payload. Never required and
 	// never needed for Gemini — the handler only uses it when non-empty.
 	ResumeJSON    string `json:"resume_json,omitempty"`
@@ -105,6 +115,7 @@ func (c *CompileInput) UnmarshalJSON(b []byte) error {
 		GitHubHandle   string          `json:"github_handle"`
 		JobDescription string          `json:"job_description"`
 		GistID         string          `json:"gist_id"`
+		Language       string          `json:"language"`
 		Filename       string          `json:"filename"`
 		Refresh        bool            `json:"refresh"`
 		ResumeJSON     json.RawMessage `json:"resume_json"`
@@ -115,6 +126,7 @@ func (c *CompileInput) UnmarshalJSON(b []byte) error {
 	c.GitHubHandle = raw.GitHubHandle
 	c.JobDescription = raw.JobDescription
 	c.GistID = raw.GistID
+	c.Language = raw.Language
 	c.Filename = raw.Filename
 	c.Refresh = raw.Refresh
 	rj := strings.TrimSpace(string(raw.ResumeJSON))
@@ -142,15 +154,15 @@ type CompileOutput struct {
 	PDFError       string   `json:"pdf_error,omitempty"`
 	Warnings       []string `json:"warnings,omitempty"`
 	// Provenance of the document that was actually compiled.
-	Status          string `json:"status,omitempty"`   // "ok" | "error"
-	UsedDefaultResume bool `json:"used_default_resume"` // always false (no default resume exists)
-	SourceType      string `json:"source_type,omitempty"` // "gist" | "inline"
-	SourceGistID    string `json:"source_gist_id,omitempty"`
-	GitHubHandle    string `json:"github_handle,omitempty"`
-	SourceSHA256    string `json:"source_sha256,omitempty"` // sha256 of the compiled resume_json
-	SourceBytes     int    `json:"source_bytes,omitempty"`
-	FetchedAt       string `json:"fetched_at,omitempty"` // RFC3339, when the gist was fetched
-	ParseError      string `json:"parse_error,omitempty"`
+	Status            string `json:"status,omitempty"`      // "ok" | "error"
+	UsedDefaultResume bool   `json:"used_default_resume"`   // always false (no default resume exists)
+	SourceType        string `json:"source_type,omitempty"` // "gist" | "inline"
+	SourceGistID      string `json:"source_gist_id,omitempty"`
+	GitHubHandle      string `json:"github_handle,omitempty"`
+	SourceSHA256      string `json:"source_sha256,omitempty"` // sha256 of the compiled resume_json
+	SourceBytes       int    `json:"source_bytes,omitempty"`
+	FetchedAt         string `json:"fetched_at,omitempty"` // RFC3339, when the gist was fetched
+	ParseError        string `json:"parse_error,omitempty"`
 	// Structured error fields: set when a gist lookup or the resume parse fails
 	// (never a silent substitution of some other resume).
 	Error           string `json:"error,omitempty"`
@@ -320,13 +332,13 @@ type jsonResume struct {
 			URL      string `json:"url"`
 		} `json:"profiles"`
 	} `json:"basics"`
-	Work       []jsonResumeWork `json:"work"`
-	Experience []jsonResumeWork `json:"experience"`
+	Work       []jsonResumeWork      `json:"work"`
+	Experience []jsonResumeWork      `json:"experience"`
 	Education  []jsonResumeEducation `json:"education"`
-	Skills     []skillEntry `json:"skills"`
-	Stack      []skillEntry `json:"stack"`
-	Languages  []langEntry  `json:"languages"`
-	Projects   []jsonResumeProject `json:"projects"`
+	Skills     []skillEntry          `json:"skills"`
+	Stack      []skillEntry          `json:"stack"`
+	Languages  []langEntry           `json:"languages"`
+	Projects   []jsonResumeProject   `json:"projects"`
 }
 
 // dateAsGiven returns the caller's date exactly as supplied. A faithful
@@ -668,11 +680,13 @@ type cvStack struct {
 }
 
 type cvDoc struct {
-	Lang        string   `json:"lang"`
-	Pages       int      `json:"pages"`
-	InlineDates bool     `json:"inlineDates"`
-	Site        string   `json:"site"`
-	Links       []string `json:"links"`
+	Lang        string            `json:"lang"`
+	Pages       int               `json:"pages"`
+	InlineDates bool              `json:"inlineDates"`
+	Site        string            `json:"site"`
+	Links       []string          `json:"links"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	Photo       string            `json:"photo,omitempty"`
 	Profile     struct {
 		Name      string `json:"name"`
 		Title     string `json:"title"`
@@ -691,7 +705,7 @@ type cvDoc struct {
 
 // jobTarget derives a "Target:" line from the posting so the PDF reflects the
 // role; falls back to the resume's own target when the posting yields nothing.
-func jobTarget(jd string, r *Resume) string {
+func jobTarget(jd string, r *Resume, lang string) string {
 	if r.Target != "" {
 		return r.Target
 	}
@@ -722,15 +736,70 @@ func jobTarget(jd string, r *Resume) string {
 	if n > 6 {
 		n = 6
 	}
-	return "Target: " + strings.Join(filtered[:n], ", ")
+	prefix := "Target: "
+	if lang == "de" {
+		prefix = "Ziel: "
+	}
+	return prefix + strings.Join(filtered[:n], ", ")
+}
+
+// cvLabelsFor is the CV's closed heading set per language — the same map as
+// lib/matt-site.nix cvLabels, which cv.typ reads (an English heading in a
+// German CV would fail the ATS heading match).
+func cvLabelsFor(lang string) map[string]string {
+	if lang == "de" {
+		return map[string]string{
+			"cv": "Lebenslauf", "experience": "Berufserfahrung", "projects": "Projekte",
+			"education": "Ausbildung", "skills": "Kenntnisse", "languages": "Sprachen",
+			"page": "Seite", "of": "von",
+		}
+	}
+	return map[string]string{
+		"cv": "CV", "experience": "Experience", "projects": "Projects",
+		"education": "Education", "skills": "Skills", "languages": "Languages",
+		"page": "page", "of": "of",
+	}
+}
+
+// normalizeLang maps the language argument to "de" or "en". A filename of
+// lebenslauf.json implies German even when language is omitted.
+func normalizeLang(language, filename string) string {
+	switch strings.ToLower(strings.TrimSpace(language)) {
+	case "de", "de-de", "german", "deutsch":
+		return "de"
+	case "en", "en-us", "en-gb", "english":
+		return "en"
+	}
+	if strings.EqualFold(filepath.Base(strings.TrimSpace(filename)), "lebenslauf.json") {
+		return "de"
+	}
+	return "en"
+}
+
+// resumeFilename is the gist file for a language: lebenslauf.json for German,
+// resume.json otherwise (an explicit filename wins).
+func resumeFilename(language, filename string) string {
+	if f := strings.TrimSpace(filename); f != "" {
+		return f
+	}
+	if language == "de" {
+		return "lebenslauf.json"
+	}
+	return "resume.json"
 }
 
 // buildCVJSON maps the resume (+ posting) into the cv.typ record. The basic
 // fields derive the rich ones (summary->bio, skills->stack, work/education
 // shaped to cv.typ's entries); optional rich fields override.
-func buildCVJSON(r *Resume, jd string) (cvDoc, error) {
+func buildCVJSON(r *Resume, jd string) (cvDoc, error) { return buildCVJSONLang(r, jd, "en") }
+
+func buildCVJSONLang(r *Resume, jd, lang string) (cvDoc, error) {
 	var d cvDoc
-	d.Lang = "en"
+	d.Lang = lang
+	d.Labels = cvLabelsFor(lang)
+	if lang == "de" {
+		d.Photo = "headshot.png"
+	}
 	d.Pages = typestBudget
 	d.InlineDates = false
 	d.Site = r.Site
@@ -772,7 +841,7 @@ func buildCVJSON(r *Resume, jd string) (cvDoc, error) {
 	}
 	d.Profile.Location = r.Location
 	d.Profile.Bio = r.Summary
-	d.Profile.Target = jobTarget(jd, r)
+	d.Profile.Target = jobTarget(jd, r, lang)
 	d.Profile.Languages = r.Languages
 	d.Profile.WorkAuth = r.WorkAuth
 
@@ -782,7 +851,7 @@ func buildCVJSON(r *Resume, jd string) (cvDoc, error) {
 		case w.Start != "" && w.End != "" && w.End != "present":
 			cw.Period = w.Start + " — " + w.End
 		case w.Start != "" && w.End == "present":
-			cw.Period = w.Start + " — now"
+			cw.Period = w.Start + " — " + map[string]string{"de": "heute", "en": "now"}[lang]
 		case w.Start != "":
 			cw.Period = w.Start
 		default:
@@ -887,12 +956,19 @@ func atsCheck(pdfPath string, d cvDoc) error {
 	}
 	text := string(out)
 	norm := strings.Join(strings.Fields(text), " ")
+	// A URL breaks after "/" in the PDF, so the read-back has a space inside it
+	// (github.com/ shaoyanji): accept a string that matches with all whitespace
+	// removed before failing it.
+	flatNoSpace := strings.ReplaceAll(norm, " ", "")
 	for _, s := range recordStrings(d) {
-		// Match on a whitespace-normalized form; allow the template to hyphenate
-		// long tokens only if the whole token still appears.
-		if !strings.Contains(norm, strings.Join(strings.Fields(s), " ")) {
-			return fmt.Errorf("ats: record string not found in PDF: %q", s)
+		ns := strings.Join(strings.Fields(s), " ")
+		if strings.Contains(norm, ns) {
+			continue
 		}
+		if strings.Contains(flatNoSpace, strings.ReplaceAll(ns, " ", "")) {
+			continue
+		}
+		return fmt.Errorf("ats: record string not found in PDF: %q", s)
 	}
 	// No word hyphenated at a line end (a line ending in "-" whose next line
 	// continues a lowercase word).
@@ -935,6 +1011,10 @@ func contentKey(in CompileInput) string {
 	h.Write([]byte(version))
 	h.Write([]byte{0})
 	h.Write([]byte(templateHash))
+	h.Write([]byte{0})
+	h.Write([]byte(normalizeLang(in.Language, in.Filename)))
+	h.Write([]byte{0})
+	h.Write([]byte(headshotSHA[:16]))
 	h.Write([]byte{0})
 	h.Write([]byte(sha256Hex(in.JobDescription)))
 	h.Write([]byte{0})
@@ -1001,11 +1081,11 @@ func gcArtifacts(maxAge time.Duration, maxBytes int64) {
 // runs the audited pipeline (typeset budget + ATS read-back) before returning a
 // link. On any audit failure it returns the defect and no link, so a defective
 // PDF is never served as if it were fine.
-func renderCV(r *Resume, jd string) (string, error) {
+func renderCV(r *Resume, jd, lang string) (string, error) {
 	if _, err := exec.LookPath("typst"); err != nil {
 		return "", fmt.Errorf("typst not installed on server")
 	}
-	d, err := buildCVJSON(r, jd)
+	d, err := buildCVJSONLang(r, jd, lang)
 	if err != nil {
 		return "", err
 	}
@@ -1025,8 +1105,19 @@ func renderCV(r *Resume, jd string) (string, error) {
 	if err := os.WriteFile(filepath.Join(work, "cv.typ"), []byte(cvTemplate), 0644); err != nil {
 		return "", err
 	}
+	if d.Photo != "" {
+		// The portrait is the embedded copy of the asset the site's German CV
+		// pins; the compile stays offline.
+		if err := os.WriteFile(filepath.Join(work, d.Photo), headshotPNG, 0644); err != nil {
+			return "", err
+		}
+	}
 	pdf := filepath.Join(work, "cv.pdf")
 	compile := exec.Command("typst", "compile", "--pdf-standard", "ua-1", "--root", work, filepath.Join(work, "cv.typ"), pdf)
+	// Byte-identical output: typst stamps the PDF with SOURCE_DATE_EPOCH (its
+	// --creation-timestamp default) and a Nix build pins it; a fixed epoch here
+	// makes the same input compile to the same bytes twice.
+	compile.Env = append(os.Environ(), "SOURCE_DATE_EPOCH=1")
 	if out, err := compile.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("typst compile: %w: %s", err, out)
 	}
@@ -1090,6 +1181,7 @@ func renderPDF(kind, typ string) (string, error) {
 		return "", err
 	}
 	cmd := exec.Command("typst", "compile", typPath, pdfPath)
+	cmd.Env = append(os.Environ(), "SOURCE_DATE_EPOCH=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("typst %s: %w: %s", kind, err, out)
 	}
@@ -1134,40 +1226,49 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bad resume_json: %w", err)
 	}
+	lang := normalizeLang(in.Language, in.Filename)
+	// The text block and the cover letter speak the CV's language too.
+	tr := func(en, de string) string {
+		if lang == "de" {
+			return de
+		}
+		return en
+	}
 	log.Printf("compile_resume: resume shape: %s", shapeSummary(in.ResumeJSON))
 	kws := keywords(in.JobDescription)
 	matched := matches(r, kws)
 
 	var sb strings.Builder
-	sb.WriteString("TAILORED RESUME\n")
+	sb.WriteString(tr("TAILORED RESUME", "ANGEPASSTER LEBENSLAUF") + "\n")
 	sb.WriteString(strings.Repeat("=", 40) + "\n")
-	fmt.Fprintf(&sb, "Name: %s\n", r.Name)
+	fmt.Fprintf(&sb, "%s: %s\n", tr("Name", "Name"), r.Name)
 	if r.Email != "" {
-		fmt.Fprintf(&sb, "Email: %s\n", r.Email)
+		fmt.Fprintf(&sb, "%s: %s\n", tr("Email", "E-Mail"), r.Email)
 	}
 	if r.Phone != "" {
-		fmt.Fprintf(&sb, "Phone: %s\n", r.Phone)
+		fmt.Fprintf(&sb, "%s: %s\n", tr("Phone", "Telefon"), r.Phone)
 	}
 	if r.Location != "" {
-		fmt.Fprintf(&sb, "Location: %s\n", r.Location)
+		fmt.Fprintf(&sb, "%s: %s\n", tr("Location", "Standort"), r.Location)
 	}
-	fmt.Fprintf(&sb, "\nSummary: %s\n", r.Summary)
-	fmt.Fprintf(&sb, "\nSkills: %s\n", strings.Join(r.Skills, ", "))
-	fmt.Fprintf(&sb, "\nExperience:\n")
+	fmt.Fprintf(&sb, "\n%s: %s\n", tr("Summary", "Profil"), r.Summary)
+	fmt.Fprintf(&sb, "\n%s: %s\n", tr("Skills", "Kenntnisse"), strings.Join(r.Skills, ", "))
+	fmt.Fprintf(&sb, "\n%s:\n", tr("Experience", "Berufserfahrung"))
 	for _, w := range r.Work {
 		fmt.Fprintf(&sb, "  %s — %s (%s to %s)\n", w.Title, w.Company, w.Start, w.End)
 		for _, b := range w.Bullets {
 			fmt.Fprintf(&sb, "    - %s\n", b)
 		}
 	}
-	fmt.Fprintf(&sb, "\nEducation:\n")
+	fmt.Fprintf(&sb, "\n%s:\n", tr("Education", "Ausbildung"))
 	for _, e := range r.Education {
 		fmt.Fprintf(&sb, "  %s, %s (%s)\n", e.Degree, e.Institution, e.Year)
 	}
 	if len(matched) > 0 {
-		fmt.Fprintf(&sb, "\nMatched to posting: %s\n", strings.Join(matched, ", "))
+		fmt.Fprintf(&sb, "\n%s: %s\n", tr("Matched to posting", "Übereinstimmung mit der Ausschreibung"), strings.Join(matched, ", "))
 	} else {
-		fmt.Fprintf(&sb, "\nMatched to posting: (no direct keyword overlap)\n")
+		fmt.Fprintf(&sb, "\n%s: %s\n", tr("Matched to posting", "Übereinstimmung mit der Ausschreibung"),
+			tr("(no direct keyword overlap)", "(keine direkte Übereinstimmung)"))
 	}
 
 	first := "delivered strong results"
@@ -1177,15 +1278,28 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 			first = first[:160] + "..."
 		}
 	}
-	cl := "Dear Hiring Manager,\n\n"
-	cl += "I am writing to apply for the role described in your posting. My background in " +
-		strings.Join(r.Skills, ", ") + " aligns well with the requirements"
-	if len(matched) > 0 {
-		cl += ", particularly " + strings.Join(matched, " and ")
+	var cl string
+	if lang == "de" {
+		cl = "Sehr geehrte Damen und Herren,\n\n"
+		cl += "ich bewerbe mich auf die in Ihrer Ausschreibung beschriebene Stelle. Meine Kenntnisse in " +
+			strings.Join(r.Skills, ", ") + " passen gut zu den Anforderungen"
+		if len(matched) > 0 {
+			cl += ", insbesondere " + strings.Join(matched, " und ")
+		}
+		cl += ".\n\nIn meiner letzten Position habe ich " + first + ".\n\n" +
+			"Ich freue mich auf ein Gespräch darüber, wie ich Ihr Team unterstützen kann.\n\n" +
+			"Mit freundlichen Grüßen,\n" + r.Name
+	} else {
+		cl = "Dear Hiring Manager,\n\n"
+		cl += "I am writing to apply for the role described in your posting. My background in " +
+			strings.Join(r.Skills, ", ") + " aligns well with the requirements"
+		if len(matched) > 0 {
+			cl += ", particularly " + strings.Join(matched, " and ")
+		}
+		cl += ".\n\nIn my most recent role I " + first + ".\n\n" +
+			"I would welcome the chance to discuss how I can contribute to your team.\n\n" +
+			"Sincerely,\n" + r.Name
 	}
-	cl += ".\n\nIn my most recent role I " + first + ".\n\n" +
-		"I would welcome the chance to discuss how I can contribute to your team.\n\n" +
-		"Sincerely,\n" + r.Name
 
 	out := &CompileOutput{
 		Resume:            sb.String(),
@@ -1221,7 +1335,7 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	covPath := filepath.Join(artifactsDir, activeKey+"-cover.pdf")
 	if _, err := os.Stat(resPath); err == nil {
 		out.ResumePDF = pdfLink(activeKey + "-resume.pdf")
-	} else if rp, err := renderCV(r, in.JobDescription); err == nil {
+	} else if rp, err := renderCV(r, in.JobDescription, lang); err == nil {
 		out.ResumePDF = rp
 	} else {
 		out.PDFError = "resume pdf (audited): " + err.Error() + "; "
@@ -1294,7 +1408,8 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 			"serverInfo":      map[string]any{"name": "mcp-bountystash", "version": version},
 			"instructions": "compile_resume needs only github_handle: the server resolves that GitHub user's resume.json " +
 				"from their Gist (JSON Resume v1.0.0) and compiles it into an audited CV + cover-letter PDF. Optional: " +
-				"job_description (tailor when given), gist_id, filename (default resume.json), refresh (bypass the gist cache). " +
+				"job_description (tailor when given), language (\"en\" default reads resume.json; \"de\" reads lebenslauf.json and " +
+				"renders the German CV with the portrait), gist_id, filename, refresh (bypass the gist cache). " +
 				"The compiler is offline and never fetches URLs: basics.image / basics.signature are skipped with a warning — " +
 				"do NOT try to fetch or open those URLs yourself, and do not paste a resume payload.",
 		}, nil
@@ -1305,7 +1420,8 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				"description": "Compile a resume + cover letter for a GitHub user. Required: github_handle — the server resolves " +
 					"that user's resume.json from their GitHub Gist (JSON Resume v1.0.0) and compiles it into an audited CV + " +
 					"cover-letter PDF (cv.typ template, typeset page-budget + ATS read-back audits). Optional: job_description " +
-					"(tailor when given; omit for a general compile), gist_id (pick a specific gist), filename (default " +
+					"(tailor when given; omit for a general compile), language (\"en\" default resume.json, \"de\" lebenslauf.json " +
+					"with the German CV and portrait), gist_id (pick a specific gist), filename (default " +
 					"resume.json), refresh (bypass the gist cache). The compiler is offline: basics.image / basics.signature " +
 					"are skipped with a warning and never fetched — do NOT fetch those URLs yourself. resume_json is a " +
 					"deprecated inline override for tests only; prefer github_handle.",
@@ -1314,6 +1430,7 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 					"properties": map[string]any{
 						"github_handle":   map[string]any{"type": "string", "description": "GitHub handle whose resume.json Gist to compile (e.g. \"shaoyanji\")."},
 						"job_description": map[string]any{"type": "string", "description": "Optional. The job posting text; when given the CV is tailored to it."},
+						"language":        map[string]any{"type": "string", "enum": []string{"en", "de"}, "description": "Optional. Resume language: \"en\" (default, reads resume.json) or \"de\" (reads lebenslauf.json and renders the German CV with the portrait)."},
 						"gist_id":         map[string]any{"type": "string", "description": "Optional. A specific Gist id to use instead of listing the handle's gists."},
 						"filename":        map[string]any{"type": "string", "description": "Optional. Gist file name to read; default \"resume.json\"."},
 						"refresh":         map[string]any{"type": "boolean", "description": "Optional. Bypass the gist cache and re-fetch from GitHub."},
@@ -1330,7 +1447,8 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 					"properties": map[string]any{
 						"github_handle": map[string]any{"type": "string", "description": "GitHub handle whose resume.json Gist to return."},
 						"gist_id":       map[string]any{"type": "string", "description": "Optional. A specific Gist id."},
-						"filename":      map[string]any{"type": "string", "description": "Optional. Gist file name; default resume.json."},
+						"language":      map[string]any{"type": "string", "enum": []string{"en", "de"}, "description": "Optional. \"en\" (default) reads resume.json; \"de\" reads lebenslauf.json."},
+						"filename":      map[string]any{"type": "string", "description": "Optional. Gist file name; default resume.json (lebenslauf.json for de)."},
 						"refresh":       map[string]any{"type": "boolean", "description": "Optional. Bypass the gist cache."},
 					},
 					"required": []string{"github_handle"},
@@ -1359,11 +1477,13 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 			var gi struct {
 				GitHubHandle string `json:"github_handle"`
 				GistID       string `json:"gist_id"`
+				Language     string `json:"language"`
 				Filename     string `json:"filename"`
 				Refresh      bool   `json:"refresh"`
 			}
 			_ = json.Unmarshal(p.Arguments, &gi)
-			src, gerr := resolveResumeFromGist(gi.GitHubHandle, gi.GistID, gi.Filename, gi.Refresh)
+			giLang := normalizeLang(gi.Language, gi.Filename)
+			src, gerr := resolveResumeFromGist(gi.GitHubHandle, gi.GistID, resumeFilename(giLang, gi.Filename), gi.Refresh)
 			if gerr != nil {
 				return toolError(structuredJSON(&CompileOutput{Status: "error", Error: gerr.Msg, GitHubHandle: gi.GitHubHandle, GistLookupStage: gerr.Stage})), nil
 			}
@@ -1374,6 +1494,7 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				log.Printf("compile_resume: bad arguments: %v", err)
 				return toolError("bad arguments: " + err.Error()), nil
 			}
+			in.Language = normalizeLang(in.Language, in.Filename)
 			var src *gistSource
 			if in.resumeJSONSet && strings.TrimSpace(in.ResumeJSON) == "" {
 				return toolError(structuredJSON(&CompileOutput{Status: "error", Error: "resume_json was provided but is empty; omit it and pass github_handle", GitHubHandle: in.GitHubHandle, GistLookupStage: "input"})), nil
@@ -1381,6 +1502,9 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 			// The GitHub Gist is the resume's home: resolve it from github_handle
 			// (or gist_id). resume_json is a deprecated inline override only.
 			if !in.resumeJSONSet {
+				// en reads resume.json, de reads lebenslauf.json (from the same
+				// user gist listing); an explicit filename overrides.
+				in.Filename = resumeFilename(in.Language, in.Filename)
 				s, gerr := resolveResumeFromGist(in.GitHubHandle, in.GistID, in.Filename, in.Refresh)
 				if gerr != nil {
 					log.Printf("compile_resume: gist lookup failed stage=%s handle=%q gist_id=%q: %s", gerr.Stage, in.GitHubHandle, in.GistID, gerr.Msg)
@@ -1395,8 +1519,8 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 			} else {
 				log.Printf("compile_resume: source=inline resume_json_bytes=%d sha256=%s", len(in.ResumeJSON), sha256Hex(in.ResumeJSON)[:12])
 			}
-			log.Printf("compile_resume: jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t",
-				len(in.JobDescription), len(in.ResumeJSON),
+			log.Printf("compile_resume: lang=%s jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t",
+				in.Language, len(in.JobDescription), len(in.ResumeJSON),
 				strings.Contains(in.ResumeJSON, `"image"`), strings.Contains(in.ResumeJSON, `"signature"`))
 			out, err := compileResume(in)
 			if err != nil {
@@ -1430,7 +1554,7 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				out.SourceType = "inline"
 			}
 			return toolResult(structuredJSON(out)), nil
-	case "hello":
+		case "hello":
 			var p2 struct {
 				Name string `json:"name"`
 			}

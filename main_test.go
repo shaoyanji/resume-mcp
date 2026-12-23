@@ -52,7 +52,7 @@ func TestBadResumeJSON(t *testing.T) {
 func TestBuildCVJSONMapping(t *testing.T) {
 	r := &Resume{
 		Name: "Matt Ji", Email: "m@x.com", Location: "Berlin", Summary: "Backend engineer",
-		Work: []Work{{Title: "Engineer", Company: "Acme", Start: "2021", End: "present", Bullets: []string{"Built Go services"}}},
+		Work:      []Work{{Title: "Engineer", Company: "Acme", Start: "2021", End: "present", Bullets: []string{"Built Go services"}}},
 		Education: []Education{{Degree: "BS CS", Institution: "State", Year: "2019"}},
 		Skills:    []string{"Go", "Kubernetes"},
 	}
