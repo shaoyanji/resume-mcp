@@ -5,9 +5,23 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// withDefaultResume points the default-resume path at a temp file for a test.
+func withDefaultResume(t *testing.T, content string) func() {
+	t.Helper()
+	old := defaultResumePath
+	p := filepath.Join(t.TempDir(), "resume.json")
+	if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defaultResumePath = p
+	return func() { defaultResumePath = old }
+}
 
 // jsonResumeSample is the JSON Resume (jsonresume.org) shape: basics.*, work[]
 // with position/highlights, skills[] as objects. A live caller sent this shape
@@ -418,7 +432,8 @@ func TestEmptySectionsWarn(t *testing.T) {
 // job_description: resume_json is optional and falls back to the default resume.
 func TestCompileWithDefaultResume(t *testing.T) {
 	defer withTempArtifacts(t)()
-	res, rerr := handle("tools/call", json.RawMessage(`{"name":"compile_resume","arguments":{"job_description":"Senior Go engineer. Kubernetes, PostgreSQL, NixOS."}}`))
+	defer withDefaultResume(t, jsonResumeSample)()
+	res, rerr := handle("tools/call", json.RawMessage(`{"name":"compile_resume","arguments":{"job_description":"Senior Go engineer. Kubernetes, gRPC, PostgreSQL, Terraform."}}`))
 	if rerr != nil {
 		t.Fatalf("rpc error: %v", rerr)
 	}
@@ -433,7 +448,7 @@ func TestCompileWithDefaultResume(t *testing.T) {
 	if !strings.Contains(out.Resume, "Matt Ji") {
 		t.Errorf("default resume did not compile: %.200s", out.Resume)
 	}
-	if !strings.Contains(out.Resume, "Bountystash") {
+	if !strings.Contains(out.Resume, "Acme") {
 		t.Errorf("default resume lost its Experience entries")
 	}
 	if out.PDFError != "" && !strings.Contains(out.PDFError, "typst not installed") {
@@ -444,6 +459,7 @@ func TestCompileWithDefaultResume(t *testing.T) {
 // get_resume returns the default resume (JSON Resume v1.0.0) and tools/list
 // advertises it plus the optional resume_json.
 func TestGetResumeToolAndSchema(t *testing.T) {
+	defer withDefaultResume(t, jsonResumeSample)()
 	res, rerr := handle("tools/call", json.RawMessage(`{"name":"get_resume","arguments":{}}`))
 	if rerr != nil {
 		t.Fatalf("get_resume rpc error: %v", rerr)
@@ -526,5 +542,21 @@ func TestStreamableHTTPGetIs405(t *testing.T) {
 	defer resp3.Body.Close()
 	if resp3.StatusCode != 200 {
 		t.Errorf("plain GET / = %d, want 200 info JSON", resp3.StatusCode)
+	}
+}
+
+// With no default resume installed, compile_resume without resume_json returns
+// a clear tool error rather than an empty CV.
+func TestMissingDefaultResumeIsToolError(t *testing.T) {
+	old := defaultResumePath
+	defaultResumePath = filepath.Join(t.TempDir(), "does-not-exist.json")
+	defer func() { defaultResumePath = old }()
+	res, rerr := handle("tools/call", json.RawMessage(`{"name":"compile_resume","arguments":{"job_description":"Go engineer"}}`))
+	if rerr != nil {
+		t.Fatalf("rpc error: %v", rerr)
+	}
+	m := res.(map[string]any)
+	if m["isError"] != true {
+		t.Errorf("want isError tool error when default resume is missing")
 	}
 }

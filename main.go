@@ -28,13 +28,26 @@ import (
 //go:embed cv.typ
 var cvTemplate string
 
-// The default resume: the operator's JSON Resume v1.0.0 document (same file as
-// lib/matt/resume.json). compile_resume falls back to it when resume_json is
-// omitted, and get_resume returns it; callers (e.g. Gemini's MCP connector)
-// then only need to send a job_description.
-//
-//go:embed resume.json
-var defaultResumeJSON string
+// The default resume is the operator's canonical JSON Resume document on this
+// host (~/.config/appflow/resume.json: email, phone, location, image,
+// signature, work, skills, projects...). It is NOT committed to this public
+// repo — the deploy copies it to defaultResumePath. compile_resume falls back
+// to it when resume_json is omitted, and get_resume returns it, so a caller
+// such as Gemini's MCP connector only has to send a job_description.
+var defaultResumePath = envOr("RESUME_PATH", "/home/devji/resume-mcp/resume.json")
+
+// loadDefaultResume reads the canonical resume.json from disk.
+func loadDefaultResume() (string, error) {
+	b, err := os.ReadFile(defaultResumePath)
+	if err != nil {
+		return "", fmt.Errorf("no default resume at %s (%v); pass resume_json, or install the resume on the server", defaultResumePath, err)
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "", fmt.Errorf("default resume at %s is empty", defaultResumePath)
+	}
+	return s, nil
+}
 
 type Work struct {
 	Title   string   `json:"title"`
@@ -1283,7 +1296,11 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 		log.Printf("tools/call name=%q args_bytes=%d", p.Name, len(p.Arguments))
 		switch p.Name {
 		case "get_resume":
-			return toolResult(strings.TrimSpace(defaultResumeJSON)), nil
+			d, derr := loadDefaultResume()
+			if derr != nil {
+				return toolError(derr.Error()), nil
+			}
+			return toolResult(d), nil
 		case "compile_resume":
 			var in CompileInput
 			if err := json.Unmarshal(p.Arguments, &in); err != nil {
@@ -1291,7 +1308,11 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				return toolError("bad arguments: " + err.Error()), nil
 			}
 			if strings.TrimSpace(in.ResumeJSON) == "" {
-				in.ResumeJSON = strings.TrimSpace(defaultResumeJSON)
+				d, derr := loadDefaultResume()
+				if derr != nil {
+					return toolError(derr.Error()), nil
+				}
+				in.ResumeJSON = d
 				log.Printf("compile_resume: no resume_json given — using the default resume (%d bytes)", len(in.ResumeJSON))
 			}
 			log.Printf("compile_resume: jd_bytes=%d resume_json_bytes=%d has_image=%t has_signature=%t",
