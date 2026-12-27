@@ -36,6 +36,17 @@ var headshotPNG []byte
 // CV pins by hash (lib/matt-site.nix headshot) — an embedded copy, never fetched.
 var headshotSHA = sha256Hex(string(headshotPNG))
 
+//go:embed signature.png
+var signaturePNG []byte
+
+// signatureSHA pins the on-file signature PNG (basics.signature Cloudinary
+// asset qa7exxxy8xvzzkmjgyxn.png, 164x40, 2391 bytes): the formal cover letter
+// embeds this copy, never fetched at compile time.
+var signatureSHA = sha256Hex(string(signaturePNG))
+
+// signaturePublicID is the Cloudinary public id of the pinned signature.
+const signaturePublicID = "qa7exxxy8xvzzkmjgyxn.png"
+
 type Work struct {
 	Title   string   `json:"title"`
 	Company string   `json:"company"`
@@ -121,6 +132,9 @@ type CompileInput struct {
 	// A finished cover letter body (plain text, paragraphs split on blank
 	// lines). Replaces the generated boilerplate; blank uses the generated one.
 	CoverLetter string `json:"cover_letter,omitempty"`
+	// Optional formal letter metadata (company, recipient, department, role,
+	// subject, reference, date). Object or JSON-encoded string.
+	CoverLetterMeta json.RawMessage `json:"cover_letter_meta,omitempty"`
 }
 
 // UnmarshalJSON accepts resume_json as a JSON string (the documented form) or
@@ -138,6 +152,7 @@ func (c *CompileInput) UnmarshalJSON(b []byte) error {
 		ResumeOverrides json.RawMessage `json:"resume_overrides"`
 		ResumeInsert    json.RawMessage `json:"resume_insert"`
 		CoverLetter     string          `json:"cover_letter"`
+		CoverLetterMeta json.RawMessage `json:"cover_letter_meta"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
@@ -149,6 +164,11 @@ func (c *CompileInput) UnmarshalJSON(b []byte) error {
 	c.Filename = raw.Filename
 	c.Refresh = raw.Refresh
 	c.CoverLetter = raw.CoverLetter
+	if v, ok, err := jsonArg(raw.CoverLetterMeta); err != nil {
+		return fmt.Errorf("cover_letter_meta: %w", err)
+	} else if ok {
+		c.CoverLetterMeta = v
+	}
 	if v, ok, err := jsonArg(raw.ResumeOverrides); err != nil {
 		return fmt.Errorf("resume_overrides: %w", err)
 	} else if ok {
@@ -202,6 +222,11 @@ type CompileOutput struct {
 	OverridesApplied  []string `json:"overrides_applied,omitempty"`
 	InsertedEntries   []string `json:"inserted_entries,omitempty"`
 	CoverLetterSource string   `json:"cover_letter_source,omitempty"` // "generated" | "caller"
+	// Formal cover-letter provenance: layout, pinned signature sha and whether
+	// the signature image was embedded in the PDF.
+	CoverLetterFormat string `json:"cover_letter_format,omitempty"` // "formal"
+	SignatureSHA256   string `json:"signature_sha256,omitempty"`
+	SignatureRendered bool   `json:"signature_rendered"`
 	// ATS screen of the compiled resume against job_description, same formula
 	// as score_resume; set only when a posting was given.
 	AtsScore int    `json:"ats_score,omitempty"`
@@ -1102,6 +1127,10 @@ func contentKey(in CompileInput) string {
 	h.Write([]byte(sha256Hex(in.ResumeJSON)))
 	h.Write([]byte{0})
 	h.Write([]byte(sha256Hex(in.CoverLetter)))
+	h.Write([]byte{0})
+	h.Write([]byte(sha256Hex(string(in.CoverLetterMeta))))
+	h.Write([]byte{0})
+	h.Write([]byte(signatureSHA[:16]))
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
@@ -1287,6 +1316,11 @@ func renderPDF(kind, typ string) (string, error) {
 	if err := os.WriteFile(typPath, []byte(typ), 0644); err != nil {
 		return "", err
 	}
+	// The embedded signature asset is copied into the scratch dir so Typst
+	// resolves image("signature.png") offline (never fetched).
+	if err := os.WriteFile(filepath.Join(work, "signature.png"), signaturePNG, 0644); err != nil {
+		return "", err
+	}
 	cmd := exec.Command("typst", "compile", typPath, pdfPath)
 	cmd.Env = append(os.Environ(), "SOURCE_DATE_EPOCH=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -1315,23 +1349,264 @@ func esc(s string) string {
 		`_`, `\_`,
 		`[`, `\[`,
 		`]`, `\]`,
+		`<`, `\<`,
+		`>`, `\>`,
+		`@`, `\@`,
+		`$`, `\$`,
+		`~`, `\~`,
 	)
 	return r.Replace(s)
 }
 
-func coverLetterTypst(r *Resume, cl string) string {
+// CoverLetterMeta is the optional formal-letter metadata (all fields optional).
+type CoverLetterMeta struct {
+	Company    string `json:"company"`
+	Recipient  string `json:"recipient"`
+	Department string `json:"department"`
+	Role       string `json:"role"`
+	Subject    string `json:"subject"`
+	Reference  string `json:"reference"`
+	Date       string `json:"date"`
+}
+
+func parseCoverLetterMeta(raw json.RawMessage) (*CoverLetterMeta, error) {
+	v, ok, err := jsonArg(raw)
+	if err != nil {
+		return nil, fmt.Errorf("cover_letter_meta: %w", err)
+	}
+	if !ok {
+		return &CoverLetterMeta{}, nil
+	}
+	var m CoverLetterMeta
+	if err := json.Unmarshal(v, &m); err != nil {
+		return nil, fmt.Errorf("cover_letter_meta: %w", err)
+	}
+	return &m, nil
+}
+
+// nowFunc is the clock the letter date reads; tests pin it for deterministic PDFs.
+var nowFunc = time.Now
+
+var deMonths = [...]string{"Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"}
+
+// letterDate formats the letter date: DD. Month YYYY for de, Month DD, YYYY for en.
+func letterDate(lang string, t time.Time) string {
+	if lang == "de" {
+		return fmt.Sprintf("%02d. %s %d", t.Day(), deMonths[int(t.Month())-1], t.Year())
+	}
+	return fmt.Sprintf("%s %d, %d", t.Month().String(), t.Day(), t.Year())
+}
+
+// typstStr renders a Typst string literal.
+func typstStr(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", " ").Replace(s) + `"`
+}
+
+// signatureMatchesPinned reports whether r.Signature names the pinned on-file
+// signature asset: either the Cloudinary public id in the URL, or a local file
+// whose sha256 equals the embedded signature. Nothing is fetched.
+func signatureMatchesPinned(r *Resume) bool {
+	s := strings.TrimSpace(r.Signature)
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, signaturePublicID) {
+		return true
+	}
+	if b, err := os.ReadFile(s); err == nil && sha256Hex(string(b)) == signatureSHA {
+		return true
+	}
+	return false
+}
+
+var jdCompanyRe = regexp.MustCompile(`(?mi)^\s*(?:company|firma|unternehmen|employer)\s*:\s*(.+?)\s*$`)
+
+// companyFromJD reads an explicit "Company: X" / "Firma: X" line from the
+// posting; it never guesses a company from prose.
+func companyFromJD(jd string) string {
+	if m := jdCompanyRe.FindStringSubmatch(jd); len(m) > 1 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+var salutationRe = regexp.MustCompile(`(?i)^(dear|sehr geehrte|hallo|guten tag|hi\b|liebe)`)
+var closingRe = regexp.MustCompile(`(?i)^(mit freundlichen grüßen|freundliche grüße|sincerely|kind regards|best regards|yours faithfully|yours sincerely|regards)\b`)
+
+type letterParts struct {
+	Salutation string
+	Body       []string
+	Closing    string
+	TypedName  string
+}
+
+// splitLetter separates a cover-letter body into salutation, paragraphs and a
+// closing/signature block. A caller letter that already opens with a salutation
+// or ends with a closing keeps its text verbatim; missing pieces are supplied
+// by the formal template.
+func splitLetter(cl string) letterParts {
+	var p letterParts
+	norm := strings.ReplaceAll(cl, "\r\n", "\n")
+	paras := strings.Split(norm, "\n\n")
+	out := make([]string, 0, len(paras))
+	for _, s := range paras {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) > 0 && salutationRe.MatchString(out[0]) {
+		lines := strings.SplitN(out[0], "\n", 2)
+		p.Salutation = strings.TrimSpace(lines[0])
+		if len(lines) > 1 && strings.TrimSpace(lines[1]) != "" {
+			out[0] = strings.TrimSpace(lines[1])
+		} else {
+			out = out[1:]
+		}
+	}
+	if len(out) > 0 {
+		last := out[len(out)-1]
+		lines := strings.Split(last, "\n")
+		for i, ln := range lines {
+			if closingRe.MatchString(strings.TrimSpace(ln)) {
+				p.Closing = strings.TrimSpace(ln)
+				rest := strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
+				p.TypedName = strings.TrimSpace(strings.ReplaceAll(rest, "\n", " "))
+				if i == 0 {
+					out = out[:len(out)-1]
+				} else {
+					out[len(out)-1] = strings.TrimSpace(strings.Join(lines[:i], "\n"))
+				}
+				break
+			}
+		}
+	}
+	p.Body = out
+	return p
+}
+
+// coverLetterTypst renders a formal one-page letter that matches cv.typ
+// typography (Libertinus Serif, same ink/hairline palette, A4, same margins
+// and paragraph leading): sender block, date, recipient block, subject line,
+// salutation, body paragraphs, formal closing, embedded signature + typed name.
+func coverLetterTypst(r *Resume, cl, lang string, meta *CoverLetterMeta, jd string, sig bool) string {
+	if meta == nil {
+		meta = &CoverLetterMeta{}
+	}
+	parts := splitLetter(cl)
+	tr := func(en, de string) string {
+		if lang == "de" {
+			return de
+		}
+		return en
+	}
+	salutation := parts.Salutation
+	if salutation == "" {
+		salutation = tr("Dear Hiring Manager,", "Sehr geehrte Damen und Herren,")
+	}
+	closing := parts.Closing
+	if closing == "" {
+		closing = tr("Sincerely,", "Mit freundlichen Grüßen,")
+	}
+	typed := parts.TypedName
+	if typed == "" {
+		typed = r.Name
+	}
+	date := strings.TrimSpace(meta.Date)
+	if date == "" {
+		date = letterDate(lang, nowFunc())
+	}
+	company := strings.TrimSpace(meta.Company)
+	if company == "" {
+		company = companyFromJD(jd)
+	}
+	role := pick(meta.Role, r.Title, r.Target)
+	subject := strings.TrimSpace(meta.Subject)
+	if subject == "" {
+		if role != "" {
+			subject = tr("Application: ", "Bewerbung: ") + role
+		} else {
+			subject = tr("Application", "Bewerbung")
+		}
+	}
+
 	var b strings.Builder
-	b.WriteString("set page(size: \"a4\", margin: 2cm)\n")
-	b.WriteString("set text(font: \"Libertinus\", size: 11pt)\n")
-	b.WriteString("set par(leading: 1.3, first-line-indent: 0)\n\n")
-	fmt.Fprintf(&b, "#align(center)[text(16pt, weight: bold)[%s]]\n\n", esc(r.Name))
-	for _, para := range strings.Split(cl, "\n\n") {
-		para = strings.TrimSpace(para)
+	fmt.Fprintf(&b, "#set document(title: %s, author: %s)\n", typstStr(subject), typstStr(r.Name))
+	b.WriteString("#set page(paper: \"a4\", margin: (top: 1.4cm, bottom: 1.4cm, left: 1.7cm, right: 1.7cm))\n")
+	fmt.Fprintf(&b, "#set text(font: (\"Libertinus Serif\", \"New Computer Modern\"), size: 9.5pt, fill: rgb(\"#111827\"), lang: %s, hyphenate: false)\n", typstStr(tr("en", "de")))
+	b.WriteString("#set par(leading: 0.5em, justify: true, first-line-indent: 0pt)\n\n")
+	b.WriteString("#let muted = rgb(\"#4b5563\")\n#let headingInk = rgb(\"#1f2937\")\n#let hairline = rgb(\"#e5e7eb\")\n\n")
+
+	// Sender block: name, location, email/phone/website; skip missing fields.
+	b.WriteString("// sender\n")
+	b.WriteString("#grid(columns: (1fr, auto), column-gutter: 12pt, align: (left + top, right + top))[\n")
+	if r.Name != "" {
+		fmt.Fprintf(&b, "  #text(size: 12pt, weight: \"bold\", fill: headingInk)[%s]\n", esc(r.Name))
+	}
+	if r.Location != "" {
+		fmt.Fprintf(&b, "  #linebreak()\n  #text(size: 8.6pt, fill: muted)[%s]\n", esc(r.Location))
+	}
+	var contact []string
+	if r.Email != "" {
+		contact = append(contact, r.Email)
+	}
+	if r.Phone != "" {
+		contact = append(contact, r.Phone)
+	}
+	if r.Site != "" {
+		contact = append(contact, r.Site)
+	}
+	if len(contact) > 0 {
+		fmt.Fprintf(&b, "  #linebreak()\n  #text(size: 8.6pt, fill: muted)[%s]\n", esc(strings.Join(contact, " · ")))
+	}
+	b.WriteString("][\n")
+	fmt.Fprintf(&b, "  #text(size: 9pt, fill: muted)[%s]\n", esc(date))
+	b.WriteString("]\n\n")
+
+	// Recipient block: company, department, recipient; omit when empty.
+	rec := make([]string, 0, 3)
+	for _, l := range []string{company, strings.TrimSpace(meta.Department), strings.TrimSpace(meta.Recipient)} {
+		if l != "" {
+			rec = append(rec, l)
+		}
+	}
+	if len(rec) > 0 {
+		b.WriteString("// recipient\n")
+		b.WriteString("#block[\n")
+		for i, l := range rec {
+			if i > 0 {
+				b.WriteString("  #linebreak()\n")
+			}
+			fmt.Fprintf(&b, "  #text(size: 9.5pt)[%s]\n", esc(l))
+		}
+		b.WriteString("]\n\n")
+	}
+
+	// Subject line (and optional reference) over a hairline.
+	b.WriteString("// subject\n")
+	fmt.Fprintf(&b, "#text(size: 10.5pt, weight: \"bold\", fill: headingInk)[%s]\n", esc(subject))
+	if ref := strings.TrimSpace(meta.Reference); ref != "" {
+		fmt.Fprintf(&b, "#v(1pt)\n#text(size: 8.8pt, fill: muted)[%s]\n", esc(ref))
+	}
+	b.WriteString("#v(0.5pt)\n#line(length: 100%, stroke: 0.4pt + hairline)\n#v(4pt)\n\n")
+
+	// Salutation and body paragraphs.
+	fmt.Fprintf(&b, "%s\n\n", esc(salutation))
+	for _, para := range parts.Body {
+		para = strings.TrimSpace(strings.Join(strings.Fields(strings.ReplaceAll(para, "\n", " ")), " "))
 		if para == "" {
 			continue
 		}
-		para = strings.ReplaceAll(para, "\n", " ")
 		fmt.Fprintf(&b, "%s\n\n", esc(para))
+	}
+
+	// Closing, embedded signature image, typed name.
+	b.WriteString("#v(6pt)\n")
+	fmt.Fprintf(&b, "%s\n", esc(closing))
+	if sig {
+		fmt.Fprintf(&b, "#v(2pt)\n#image(\"signature.png\", width: 4.5cm, alt: %s)\n", typstStr("Signature of "+r.Name))
+	}
+	if typed != "" {
+		fmt.Fprintf(&b, "#v(2pt)\n#text(weight: \"bold\")[%s]\n", esc(typed))
 	}
 	return b.String()
 }
@@ -1439,8 +1714,20 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	if r.Image != "" {
 		out.Warnings = append(out.Warnings, "basics.image skipped (not fetched; offline compile): "+r.Image)
 	}
-	if r.Signature != "" {
-		out.Warnings = append(out.Warnings, "basics.signature skipped (not fetched; offline compile): "+r.Signature)
+	meta, merr := parseCoverLetterMeta(in.CoverLetterMeta)
+	if merr != nil {
+		return nil, merr
+	}
+	sigOK := signatureMatchesPinned(r)
+	out.CoverLetterFormat = "formal"
+	out.SignatureRendered = sigOK
+	if sigOK {
+		out.SignatureSHA256 = signatureSHA
+	}
+	if strings.TrimSpace(r.Signature) == "" {
+		out.Warnings = append(out.Warnings, "basics.signature absent — formal cover letter rendered without signature")
+	} else if !sigOK {
+		out.Warnings = append(out.Warnings, "basics.signature skipped (does not match pinned signature asset; not fetched; offline compile): "+r.Signature)
 	}
 	if len(r.Work) == 0 {
 		out.Warnings = append(out.Warnings, "resume_json has no work/experience entries — the Experience section is empty")
@@ -1467,7 +1754,7 @@ func compileResume(in CompileInput) (*CompileOutput, error) {
 	}
 	if _, err := os.Stat(covPath); err == nil {
 		out.CoverLetterPDF = pdfLink(activeKey + "-cover.pdf")
-	} else if cp, err := renderPDF("cover", coverLetterTypst(r, cl)); err == nil {
+	} else if cp, err := renderPDF("cover", coverLetterTypst(r, cl, lang, meta, in.JobDescription, sigOK)); err == nil {
 		out.CoverLetterPDF = cp
 	} else {
 		out.PDFError += "cover pdf: " + err.Error() + "; "
@@ -1593,8 +1880,9 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				"roles; null deletes a key), resume_insert (prepend work/project/skill entries), resume_json (a complete inline " +
 				"resume instead of the gist), cover_letter (your own letter text). score_resume scores a resume against a " +
 				"posting (0-100: keyword coverage, content, ATS structure, best practices) and lists the missing keywords — " +
-				"call it before and after tailoring. The compiler is offline and never fetches URLs: basics.image / " +
-				"basics.signature are skipped with a warning — do NOT try to fetch or open those URLs yourself.",
+				"call it before and after tailoring. The compiler is offline and never fetches URLs: basics.image is " +
+				"skipped with a warning; basics.signature renders the pinned on-file signature image only when it matches " +
+				"the embedded asset — do NOT try to fetch or open those URLs yourself.",
 		}, nil
 	case "tools/list":
 		return toolsListResult{Tools: []map[string]any{
@@ -1614,16 +1902,17 @@ func handle(method string, params json.RawMessage) (any, map[string]any) {
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"github_handle":   map[string]any{"type": "string", "description": "GitHub handle whose resume.json Gist to compile (e.g. \"shaoyanji\")."},
-						"job_description": map[string]any{"type": "string", "description": "Optional. The job posting text; when given the CV is tailored to it and the response carries ats_score / ats_band."},
-						"language":        map[string]any{"type": "string", "enum": []string{"en", "de"}, "description": "Optional. Resume language: \"en\" (default, reads resume.json) or \"de\" (reads lebenslauf.json and renders the German CV with the portrait)."},
-						"gist_id":         map[string]any{"type": "string", "description": "Optional. A specific Gist id to use instead of listing the handle's gists."},
-						"filename":        map[string]any{"type": "string", "description": "Optional. Gist file name to read; default \"resume.json\"."},
-						"refresh":         map[string]any{"type": "boolean", "description": "Optional. Bypass the gist cache and re-fetch from GitHub."},
-						"resume_overrides": map[string]any{"type": "object", "description": "Optional. JSON merge patch (RFC 7386) applied over the resolved resume: objects merge, null deletes a key, other values replace. E.g. {\"basics\":{\"label\":\"Engineering Manager\"}} changes the CV title line, {\"basics\":{\"summary\":\"...\"}} rewrites the profile. Applied to the gist copy in memory only — the gist is not modified. An object or a JSON-encoded string."},
-						"resume_insert":    map[string]any{"type": "object", "description": "Optional. Entries prepended to array fields (work, projects, skills, education) or merged into objects, e.g. {\"projects\":[{...}]} puts a new project first (the CV shows the first six). An object or a JSON-encoded string."},
-						"resume_json":     map[string]any{"type": "string", "description": "Optional. A complete inline JSON Resume document used instead of the gist (a tailored copy or hand-built variant). An object or a JSON-encoded string."},
-						"cover_letter":    map[string]any{"type": "string", "description": "Optional. A finished cover letter body (plain text); replaces the generated boilerplate. Include your own salutation and sign-off."},
+						"github_handle":     map[string]any{"type": "string", "description": "GitHub handle whose resume.json Gist to compile (e.g. \"shaoyanji\")."},
+						"job_description":   map[string]any{"type": "string", "description": "Optional. The job posting text; when given the CV is tailored to it and the response carries ats_score / ats_band."},
+						"language":          map[string]any{"type": "string", "enum": []string{"en", "de"}, "description": "Optional. Resume language: \"en\" (default, reads resume.json) or \"de\" (reads lebenslauf.json and renders the German CV with the portrait)."},
+						"gist_id":           map[string]any{"type": "string", "description": "Optional. A specific Gist id to use instead of listing the handle's gists."},
+						"filename":          map[string]any{"type": "string", "description": "Optional. Gist file name to read; default \"resume.json\"."},
+						"refresh":           map[string]any{"type": "boolean", "description": "Optional. Bypass the gist cache and re-fetch from GitHub."},
+						"resume_overrides":  map[string]any{"type": "object", "description": "Optional. JSON merge patch (RFC 7386) applied over the resolved resume: objects merge, null deletes a key, other values replace. E.g. {\"basics\":{\"label\":\"Engineering Manager\"}} changes the CV title line, {\"basics\":{\"summary\":\"...\"}} rewrites the profile. Applied to the gist copy in memory only — the gist is not modified. An object or a JSON-encoded string."},
+						"resume_insert":     map[string]any{"type": "object", "description": "Optional. Entries prepended to array fields (work, projects, skills, education) or merged into objects, e.g. {\"projects\":[{...}]} puts a new project first (the CV shows the first six). An object or a JSON-encoded string."},
+						"resume_json":       map[string]any{"type": "string", "description": "Optional. A complete inline JSON Resume document used instead of the gist (a tailored copy or hand-built variant). An object or a JSON-encoded string."},
+						"cover_letter":      map[string]any{"type": "string", "description": "Optional. A finished cover letter body (plain text); replaces the generated boilerplate. Include your own salutation and sign-off (the formal letter layout supplies a default salutation/closing when absent)."},
+						"cover_letter_meta": map[string]any{"type": "object", "description": "Optional. Formal letter metadata: company, recipient, department, role, subject, reference, date (e.g. \"27. Dezember 2026\" or \"December 27, 2026\"). Missing fields are derived from the resume/posting or omitted; never invent a person's name. An object or a JSON-encoded string."},
 					},
 					"required": []string{"github_handle"},
 				},
@@ -1841,9 +2130,9 @@ func newMux() *http.ServeMux {
 				"public_url": publicURL,
 				"pipeline":   "cv.json -> cv.typ (typst --pdf-standard ua-1) -> typeset budget -> ATS read-back",
 				"gc": map[string]any{
-					"ttl":        artifactTTL.String(),
-					"max_bytes":  artifactMaxBytes,
-					"interval":   gcInterval.String(),
+					"ttl":       artifactTTL.String(),
+					"max_bytes": artifactMaxBytes,
+					"interval":  gcInterval.String(),
 				},
 			}, 200)
 			return

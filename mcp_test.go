@@ -241,9 +241,14 @@ func TestCompileResumeJSONResumeShapeEndToEnd(t *testing.T) {
 	if !strings.Contains(out.CoverLetter, "Matt Ji") {
 		t.Errorf("cover letter missing name")
 	}
-	// The optional external assets are skipped with a warning, not a failure.
-	if len(out.Warnings) != 2 {
-		t.Errorf("warnings = %v, want 2 (image + signature skipped)", out.Warnings)
+	// The optional external image is skipped with a warning; the pinned on-file
+	// signature is embedded in the formal cover letter (never fetched).
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "basics.image skipped") {
+		t.Errorf("warnings = %v, want one basics.image-skipped warning", out.Warnings)
+	}
+	if out.CoverLetterFormat != "formal" || !out.SignatureRendered || out.SignatureSHA256 != signatureSHA {
+		t.Errorf("cover provenance = format %q rendered %v sha %q, want formal/true/%s",
+			out.CoverLetterFormat, out.SignatureRendered, out.SignatureSHA256, signatureSHA[:12])
 	}
 	if out.PDFError != "" {
 		if strings.Contains(out.PDFError, "typst not installed") {
@@ -259,8 +264,8 @@ func TestCompileResumeJSONResumeShapeEndToEnd(t *testing.T) {
 	}
 }
 
-// The same payload without basics.image / basics.signature must compile clean,
-// with no warnings.
+// The same payload without basics.image / basics.signature compiles without
+// the image warning and warns that no signature was invented for the letter.
 func TestCompileResumeWithoutOptionalAssets(t *testing.T) {
 	defer withTempArtifacts(t)()
 	out, err := compileResume(CompileInput{
@@ -270,8 +275,11 @@ func TestCompileResumeWithoutOptionalAssets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compileResume(no assets): %v", err)
 	}
-	if len(out.Warnings) != 0 {
-		t.Errorf("warnings = %v, want none when basics.image/signature are absent", out.Warnings)
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "basics.signature absent") {
+		t.Errorf("warnings = %v, want one basics.signature-absent warning", out.Warnings)
+	}
+	if out.SignatureRendered {
+		t.Errorf("signature_rendered = true without basics.signature")
 	}
 	if !strings.Contains(out.Resume, "Matt Ji") {
 		t.Errorf("resume missing name")
@@ -303,8 +311,12 @@ func TestCompileResumeUnreachableImageURLIsSkipped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unreachable image must not fail the compile: %v", err)
 	}
-	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "basics.image skipped") {
-		t.Errorf("warnings = %v, want one basics.image-skipped warning", out.Warnings)
+	joined := strings.Join(out.Warnings, " | ")
+	if !strings.Contains(joined, "basics.image skipped") || strings.Contains(joined, "basics.signature skipped") {
+		t.Errorf("warnings = %v, want only the basics.image-skipped warning", out.Warnings)
+	}
+	if strings.Contains(joined, "basics.signature absent") == false {
+		t.Errorf("warnings = %v, want the signature-absent warning", out.Warnings)
 	}
 	if !strings.Contains(out.Resume, "Matt Ji") {
 		t.Errorf("resume missing name")
@@ -971,8 +983,12 @@ func TestHandleWithoutResumeGistIsExplicitError(t *testing.T) {
 // warnings (skipped, never fetched) — no failure.
 func TestGistResumeWithImageSignatureWarns(t *testing.T) {
 	defer withTempArtifacts(t)()
-	content := strings.Replace(jsonResumeSample, `"name": "Matt Ji",`,
-		`"name": "Matt Ji", "image": "https://res.cloudinary.com/x/y.svg", "signature": "https://res.cloudinary.com/x/s.png",`, 1)
+	content := strings.ReplaceAll(jsonResumeSample,
+		"https://res.cloudinary.com/de1eajx01/image/upload/v1765739348/lu7yx5irrcpfmisnhfzi.svg",
+		"https://res.cloudinary.com/x/y.svg")
+	content = strings.ReplaceAll(content,
+		"https://res.cloudinary.com/de1eajx01/image/upload/v1765739484/qa7exxxy8xvzzkmjgyxn.png",
+		"https://res.cloudinary.com/x/s.png")
 	withFakeGitHub(t, "octocat", map[string]map[string]string{"g1": {"resume.json": content}})
 	_, text, isErr := compileCall(t, map[string]any{"github_handle": "octocat", "job_description": "engineer"})
 	if isErr {
